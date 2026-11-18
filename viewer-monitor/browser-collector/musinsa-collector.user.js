@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         무신사 보는사람수·품절 크롬 수집기 (코드그라피)
 // @namespace    codegraphy-musinsa-monitor
-// @version      1.0.0
+// @version      1.0.1
 // @description  열어 둔 무신사 탭에서 30분마다 보는 사람 수·판매 상태·옵션 재고를 확인해 구글 시트로 보냅니다.
 // @match        https://www.musinsa.com/*
 // @grant        GM_xmlhttpRequest
@@ -90,7 +90,8 @@
       key = v.trim();
       GM_setValue('sharedKey', key);
     }
-    if (!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(url) || !key) {
+    // 회사(구글 워크스페이스) 계정은 주소에 /a/macros/회사도메인/ 이 들어가서 두 모양 모두 허용 [1.0.1]
+    if (!/^https:\/\/script\.google\.com\/(a\/macros\/[^/]+|macros)\/s\/[^/]+\/exec$/.test(url) || !key) {
       setBadge('설정이 올바르지 않아요 (Tampermonkey 메뉴 → 설정 다시 입력)', '#b00020');
       return null;
     }
