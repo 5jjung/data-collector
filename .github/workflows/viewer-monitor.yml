@@ -50,7 +50,7 @@ jobs:
     defaults:
       run:
         # [수정15] 윈도우 기본 명령창(PowerShell)을 쓰도록 명시
-        shell: powershell
+        shell: cmd
         working-directory: viewer-monitor
     steps:
       - name: 저장소 코드 가져오기
