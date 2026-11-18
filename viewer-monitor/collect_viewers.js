@@ -226,19 +226,43 @@ async function fetchLikes(codes) {
 }
 
 // ─────────────────────────────────────────────────────────
-// 3. 상품 상세페이지에서 "N명이 보고 있어요" 값 추출
+// 3. "N명이 보고 있어요" 값 추출  [수정-시청자0명]
+//   기존: 상세페이지 열고 2초 뒤 글자 검색 → 못 찾으면 0 반환
+//     → 배지는 페이지가 나중에 API(/page-view)로 받아 그리는 값이라
+//       늦게 뜨거나 막히면 무조건 "0명"으로 기록되는 문제가 있었음.
+//   변경: 화면이 실제로 쓰는 API를 직접 호출해서 숫자를 받음.
+//     https://goods-detail.musinsa.com/api2/goods/{상품번호}/page-view
+//     → {"data":{"goodsPageViewCount":72}}
+//   API 실패 시 상세페이지 배지를 최대 8초 기다려 읽고,
+//   그래도 모르면 0이 아니라 null(빈칸)로 남겨서 "0명"과 "확인실패"를 구분합니다.
 // ─────────────────────────────────────────────────────────
+const VIEWER_API = (code) => `https://goods-detail.musinsa.com/api2/goods/${code}/page-view`;
+let viewerFailLogged = 0;
+
 async function checkViewer(page, code) {
+  // 1순위: 무신사 페이지 안에서 API 호출 (브라우저 쿠키·헤더 그대로 사용)
+  try {
+    const r = await page.evaluate(async (url) => {
+      const res = await fetch(url, { credentials: 'include', headers: { Accept: 'application/json' } });
+      return { status: res.status, body: res.ok ? await res.json() : null };
+    }, VIEWER_API(code));
+    const n = r.body?.data?.goodsPageViewCount;
+    if (typeof n === 'number') return n;
+    if (viewerFailLogged++ < 3) console.log(`   [진단] ${code} 시청자 API 응답 status=${r.status}`);
+  } catch (e) {
+    if (viewerFailLogged++ < 3) console.log(`   [진단] ${code} 시청자 API 호출 실패: ${e.message}`);
+  }
+
+  // 2순위: 상세페이지 배지 읽기 (나타날 때까지 최대 8초 대기)
   try {
     await page.goto(productUrl(code), { waitUntil: 'domcontentloaded', timeout: 20000 });
-    await page.waitForTimeout(2000);
-
-    const bodyText = await page.evaluate(() => document.body.innerText);
-    const match = bodyText.match(/(\d+)\s*명이\s*보고\s*있어요/);
-    return match ? parseInt(match[1], 10) : 0;
+    const badge = page.getByText(/\d+\s*명이\s*보고\s*있어요/).first();
+    await badge.waitFor({ timeout: 8000 });
+    const m = (await badge.innerText()).match(/(\d+)\s*명이/);
+    return m ? parseInt(m[1], 10) : null;
   } catch (e) {
-    console.log(`   [경고] ${code} 확인 실패: ${e.message}`);
-    return null;
+    console.log(`   [경고] ${code} 시청자 확인 실패 (빈칸 기록): ${e.message.split('\n')[0]}`);
+    return null; // ★ 0이 아니라 null: "아무도 안 봄"과 "못 읽음"을 구분
   }
 }
 
@@ -565,7 +589,14 @@ async function main() {
   console.log(`   -> 현재 추적 중인 사라진 상품 ${missingMap.size}개`);
 
   const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  // [수정-시청자0명] 기본 헤드리스 UA("HeadlessChrome")는 차단될 수 있어 일반 크롬처럼 접속
+  const context = await browser.newContext({
+    viewport: { width: 1400, height: 900 },
+    locale: 'ko-KR',
+    timezoneId: 'Asia/Seoul',
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+  });
+  const page = await context.newPage();
 
   // ★ 다중 URL 처리: VIEWER_SEASONS 에 적힌 시즌·태그를 모두 수집 ([수정4])
   //   상품마다 어느 시즌 목록에서 찾았는지(season)를 같이 기억합니다.
