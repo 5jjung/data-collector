@@ -14,6 +14,12 @@
 //   TEST_NOW=2026-10-24T15:00  -> 한국시간을 이 시각으로 가정 (DRY_RUN=1일 때만 동작)
 //
 // ★ 이번 수정 위치는 파일에서 "[수정" 으로 검색하면 모두 찾을 수 있습니다.
+//
+// ★ [수정16-브라우저수집] 2026-11-18
+//   무신사 상품 상세 서버(goods-detail)가 프로그램 요청을 403으로 막아서,
+//   보는 사람 수·품절 정보는 사용자 크롬의 수집 스크립트(Tampermonkey)가 확인해
+//   시트의 '브라우저_수집' 탭에 적고, 이 코드는 그 탭을 읽어서 기존 탭들에 기록합니다.
+//   좋아요(like API)와 상품 목록은 예전처럼 이 코드가 직접 수집합니다.
 
 const { chromium } = require('playwright');
 const { google } = require('googleapis');
@@ -226,158 +232,82 @@ async function fetchLikes(codes) {
 }
 
 // ─────────────────────────────────────────────────────────
-// 3. "N명이 보고 있어요" 값 추출  [수정-시청자0명]
-//   기존: 상세페이지 열고 2초 뒤 글자 검색 → 못 찾으면 0 반환
-//     → 배지는 페이지가 나중에 API(/page-view)로 받아 그리는 값이라
-//       늦게 뜨거나 막히면 무조건 "0명"으로 기록되는 문제가 있었음.
-//   변경: 화면이 실제로 쓰는 API를 직접 호출해서 숫자를 받음.
-//     https://goods-detail.musinsa.com/api2/goods/{상품번호}/page-view
-//     → {"data":{"goodsPageViewCount":72}}
-//   API 실패 시 상세페이지 배지를 최대 8초 기다려 읽고,
-//   그래도 모르면 0이 아니라 null(빈칸)로 남겨서 "0명"과 "확인실패"를 구분합니다.
+// 3. 보는 사람 수 · 상품 상세(품절/옵션/재고)  [수정16-브라우저수집]
+//   지금까지의 경과:
+//     [수정-시청자0명] 상세페이지 배지 읽기 → [수정14] 무신사 API 직접 호출
+//     → 둘 다 무신사 보안 시스템이 "프로그램이 보낸 요청"으로 보고 403 차단.
+//       (회사 PC에서 실행해도 똑같이 막힘. 사람이 쓰는 크롬에서는 정상)
+//   [수정16] 바꾼 방식:
+//     사용자 크롬에 설치한 수집 스크립트(Tampermonkey)가 30분마다
+//     보는 사람 수·상세·옵션·재고를 확인해서 시트의 '브라우저_수집' 탭에 적어 둡니다.
+//     이 코드는 무신사에 직접 묻지 않고, 그 탭을 "읽기만" 합니다.
+//   안전장치:
+//     수집 시각이 BROWSER_MAX_AGE_MIN(50분)보다 오래됐으면 "모름"으로 처리합니다.
+//       - 보는 사람 수 → 빈칸 (0명과 구분)
+//       - 품절 판정   → "조회 실패"로 처리해서 잘못된 품절/재입고 알림을 보내지 않음
 // ─────────────────────────────────────────────────────────
-// ─────────────────────────────────────────────────────────
-// [수정14-보는사람수] 위 방식 점검 결과 문제점과 바꾼 내용
-//   문제① 1순위 API를 "브라우저 페이지 안(page.evaluate)"에서 불렀음.
-//     페이지 주소(www.musinsa.com)와 API 주소(goods-detail.musinsa.com)가 달라서
-//     브라우저 보안 규칙(CORS: 다른 주소로 요청할 때 브라우저가 막는 규칙)에 걸려
-//     'Failed to fetch'로 실패할 수 있음. credentials:'include'(쿠키 같이 보내기)가 있으면 더 엄격히 막힘.
-//     → 같은 파일의 품절 모니터와 좋아요 수집은 "Node에서 직접" 무신사 서버를 불러서 잘 되고 있음.
-//   문제② 1순위가 실패하면 상품마다 상세페이지를 열고 최대 8초씩 기다림.
-//     상품이 많으면 실행 시간이 크게 늘어 GitHub Actions 시간 제한에 걸리고,
-//     시트 기록 단계([5/5]) 전에 작업이 끊길 수 있음.
-//   문제③ 배지 글자 정규식이 쉼표 숫자("1,234명")를 못 읽었음.
-//   문제④ 응답 모양이 조금만 달라도 조용히 실패하고, 진단 로그는 처음 3건만 찍혀 원인 파악이 어려웠음.
-//
-//   바꾼 방식 (위에서부터 차례로 시도, 성공하면 바로 끝):
-//     1순위: Node에서 직접 API 호출 (품절 모니터와 같은 방식 → CORS 문제 없음)
-//     2순위: 상세페이지를 열고, 페이지가 스스로 부르는 page-view 응답을 가로채서 숫자 읽기
-//     3순위: 화면 글자에서 "N명이 보고 있어요 / 보는 중" 찾기 (쉼표 숫자 지원)
-//     전부 실패하면 null(빈칸). 0명과 "확인 실패"를 구분하기 위함.
-//   시간 보호: 2·3순위(브라우저 방식)가 10번 연속 실패하면 이번 회차 나머지는 1순위만 시도.
-//   진단: 3단계가 끝나면 "어느 방법으로 몇 개 성공/실패" 요약을 로그에 찍음.
-// ─────────────────────────────────────────────────────────
-const VIEWER_API = (code) => `https://goods-detail.musinsa.com/api2/goods/${code}/page-view`;
-// 품절 모니터에서 이미 잘 동작하는 헤더와 같은 형태 (일반 크롬처럼 보이게)
-const VIEWER_HEADERS = {
-  Accept: 'application/json',
-  Referer: 'https://www.musinsa.com/',
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-};
-const VIEWER_BROWSER_GIVEUP = 10; // 브라우저 방식 연속 실패 허용 횟수
-// 성공/실패 집계표 (로그 요약용)
-const viewerStats = { api: 0, network: 0, dom: 0, fail: 0, browserFailStreak: 0, browserSkipped: false, diagLogged: 0 };
+const BROWSER_SHEET = '브라우저_수집';   // 크롬 수집 결과가 들어오는 탭 (Apps Script가 만들고 덮어씀)
+const BROWSER_MAX_AGE_MIN = 50;          // 이보다 오래된 수집 결과는 쓰지 않음 (분)
+let browserCachePromise = null;          // 한 번 실행에 탭을 한 번만 읽도록 기억해 두는 곳
 
-// 진단 로그는 최대 8건까지만 (로그가 너무 길어지지 않게)
-function viewerDiag(msg) {
-  if (viewerStats.diagLogged++ < 8) console.log(`   [진단] ${msg}`);
-}
-
-// 응답(JSON)에서 보는 사람 수 숫자를 꺼냄.
-//   무신사가 이름을 살짝 바꿔도 찾을 수 있게 후보 이름을 여러 개 확인합니다.
-//   숫자가 "72"처럼 글자로 와도 numOrNull이 숫자로 바꿔 줍니다.
-function extractViewerCount(json) {
-  const d = json?.data ?? json;
-  const candidates = [
-    d?.goodsPageViewCount, // 기존에 확인된 이름
-    d?.pageViewCount,
-    d?.viewCount,
-    d?.count,
-    typeof d === 'number' ? d : undefined,
-  ];
-  for (const v of candidates) {
-    const n = numOrNull(v);
-    if (n !== null && n >= 0) return n;
-  }
-  return null;
-}
-
-// 1순위: Node에서 직접 API 호출 (최대 2번 시도, 한 번에 10초 제한)
-async function fetchViewerApi(code) {
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const controller = new AbortController();               // 10초 넘으면 요청을 끊기 위한 장치
-    const timer = setTimeout(() => controller.abort(), 10000);
+// '브라우저_수집' 탭 읽기 → Map(상품번호 → { t: 수집시각, viewers: 보는 사람 수, stock: 상세·옵션·재고, error })
+//   보는 사람 수 쪽(main)과 품절 쪽(runStockMonitor)이 같이 씁니다.
+function loadBrowserCache(sheets, spreadsheetId) {
+  if (!browserCachePromise) browserCachePromise = (async () => {
+    const map = new Map();
     try {
-      const res = await fetch(VIEWER_API(code), { headers: VIEWER_HEADERS, signal: controller.signal });
-      const text = await res.text();                        // 실패 원인 확인용으로 글자 그대로 먼저 받음
-      if (res.ok) {
-        let json = null;
-        try { json = JSON.parse(text); } catch { /* JSON이 아니면 아래에서 진단 로그 */ }
-        const n = extractViewerCount(json);
-        if (n !== null) return n;
-        viewerDiag(`${code} API 응답은 성공(200)인데 숫자를 못 찾음 → 응답 앞부분: ${text.slice(0, 200)}`);
-        return null;                                        // 응답 모양 문제는 재시도해도 같으므로 바로 종료
+      const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: `'${BROWSER_SHEET}'!A2:E` });
+      for (const r of res.data.values || []) {
+        const code = String(r[0] || '').trim();
+        if (!/^\d{5,}$/.test(code)) continue;
+        let stock = null;
+        try { stock = r[3] ? JSON.parse(r[3]) : null; } catch { stock = { error: '품절 데이터 형식 오류' }; }
+        map.set(code, { t: String(r[1] || ''), viewers: numOrNull(r[2]), stock, error: String(r[4] || '') });
       }
-      viewerDiag(`${code} API 응답 status=${res.status} → 응답 앞부분: ${text.slice(0, 120)}`);
-      // 429(요청 너무 많음)·5xx(서버 일시 오류)만 다시 시도, 나머지(403 차단 등)는 바로 종료
-      if (![429, 500, 502, 503, 504].includes(res.status)) return null;
     } catch (e) {
-      viewerDiag(`${code} API 호출 실패(${attempt}회차): ${e.name === 'AbortError' ? '10초 시간 초과' : e.message}`);
-    } finally {
-      clearTimeout(timer);
+      console.log(`   [경고] '${BROWSER_SHEET}' 탭을 못 읽었어요 (아직 크롬 수집을 한 번도 안 했으면 정상): ${e.message}`);
     }
-    await new Promise((r) => setTimeout(r, 800 * attempt)); // 잠깐 쉬었다가 재시도
-  }
-  return null;
+    // 진단: 가장 최근 수집이 몇 분 전인지
+    const times = [...map.values()].map((v) => Date.parse(v.t)).filter(Number.isFinite);
+    const latest = times.length ? Math.max(...times) : null;
+    const ageMin = latest === null ? null : Math.round((currentTime().getTime() - latest) / 60000);
+    console.log(`[진단] 브라우저 수집 데이터 ${map.size}개 · 마지막 수집 ${ageMin === null ? '없음' : `${ageMin}분 전`}`);
+    if (ageMin === null || ageMin > BROWSER_MAX_AGE_MIN) {
+      console.log(`   [경고] 크롬 수집이 ${BROWSER_MAX_AGE_MIN}분 넘게 안 됐어요. 노트북 크롬에 무신사 탭이 열려 있는지 확인해 주세요.`);
+    }
+    return map;
+  })();
+  return browserCachePromise;
 }
 
-// 2·3순위: 상세페이지를 열어서 읽기
-async function readViewerFromPage(page, code) {
-  // 2순위 준비: 페이지를 열기 "전에" page-view 응답을 기다리도록 걸어 둠
-  //   (열고 나서 기다리면 이미 지나간 응답을 놓칠 수 있기 때문)
-  const netPromise = page
-    .waitForResponse((res) => res.url().includes(`/goods/${code}/page-view`), { timeout: 12000 })
-    .then(async (res) => (res.ok() ? extractViewerCount(await res.json().catch(() => null)) : null))
-    .catch(() => null);
-
-  try {
-    await page.goto(productUrl(code), { waitUntil: 'domcontentloaded', timeout: 20000 });
-  } catch (e) {
-    viewerDiag(`${code} 상세페이지 열기 실패: ${e.message.split('\n')[0]}`);
-  }
-
-  const fromNet = await netPromise;
-  if (fromNet !== null) return { n: fromNet, via: 'network' };
-
-  // 3순위: 화면 전체 글자에서 "N명이 보고 있어요" 또는 "N명이 보는 중" 찾기 (최대 4초, 0.5초마다 확인)
-  //   ([\d,]+) → 쉼표가 들어간 숫자(1,234)도 읽음
-  const fromDom = await page
-    .waitForFunction(() => {
-      const m = (document.body?.innerText || '').match(/([\d,]+)\s*명이?\s*(보고|보는)/);
-      return m ? m[1] : null;
-    }, null, { timeout: 4000, polling: 500 })
-    .then((h) => h.jsonValue())
-    .catch(() => null);
-  const n = numOrNull(fromDom);
-  if (n !== null) return { n, via: 'dom' };
-  return null;
+// 이 수집 결과가 충분히 최신인가? (50분 이내)
+function isFresh(entry) {
+  const t = Date.parse(entry?.t);
+  return Number.isFinite(t) && currentTime().getTime() - t <= BROWSER_MAX_AGE_MIN * 60000;
 }
 
-async function checkViewer(page, code) {
-  // 1순위
-  const fromApi = await fetchViewerApi(code);
-  if (fromApi !== null) { viewerStats.api++; return fromApi; }
-
-  // 2·3순위 (연속 실패로 꺼진 상태가 아닐 때만)
-  if (!viewerStats.browserSkipped) {
-    const r = await readViewerFromPage(page, code);
-    if (r) {
-      viewerStats[r.via]++;
-      viewerStats.browserFailStreak = 0;
-      return r.n;
-    }
-    if (++viewerStats.browserFailStreak >= VIEWER_BROWSER_GIVEUP) {
-      viewerStats.browserSkipped = true;
-      console.log(`   [경고] 상세페이지 방식이 ${VIEWER_BROWSER_GIVEUP}번 연속 실패 → 실행 시간 보호를 위해 이번 회차 남은 상품은 API만 시도합니다.`);
-    }
-  }
-
-  viewerStats.fail++;
-  return null; // ★ 0이 아니라 null: "아무도 안 봄"과 "못 읽음"을 구분
+// 보는 사람 수 꺼내기 + 결과 집계 (로그 요약용)
+const viewerStats = { ok: 0, stale: 0, missing: 0, error: 0 };
+function viewerFromBrowser(cache, code) {
+  const c = cache.get(code);
+  if (!c) { viewerStats.missing++; return null; }          // 크롬이 아직 이 상품을 확인 안 함 (새 상품 등)
+  if (!isFresh(c)) { viewerStats.stale++; return null; }   // 50분 넘은 옛날 값 → 쓰지 않음
+  if (c.viewers === null) { viewerStats.error++; return null; } // 크롬도 확인 실패
+  viewerStats.ok++;
+  return c.viewers;
 }
 
-// 리스팅에서 사라진 상품이 "품절"인지 다른 사유인지 상세페이지로 판별
-async function classifyMissing(page, code) {
+// 리스팅에서 사라진 상품이 "품절"인지 다른 사유인지 판별
+// [수정16] 1순위: 크롬 수집 결과(상세 정보)로 판별 / 2순위: 예전처럼 상세페이지 글자로 판별
+async function classifyMissing(page, code, cache) {
+  const c = cache && cache.get(code);
+  if (c && isFresh(c) && c.stock && !c.stock.error) {
+    const s = c.stock;
+    if (s.gone) return '페이지없음';
+    const d = s.detail || {};
+    if (d.goodsSaleType === 'SOLDOUT' || (d.goodsSaleType === 'SALE' && d.isOutOfStock)) return '전체품절';
+    if (d.goodsSaleType === 'STOP_SALE') return '판매중지';
+  }
   try {
     const res = await page.goto(productUrl(code), { waitUntil: 'domcontentloaded', timeout: 20000 });
     await page.waitForTimeout(2500);
@@ -731,13 +661,15 @@ async function main() {
   if (!uniqueProducts.length) throw new Error('상품 목록 0개: 기존 스냅샷과 기록 보호를 위해 수집 중단');
   const likeMap = await fetchLikes(uniqueProducts.map((p) => p.code));
 
-  console.log('[3/5] 각 상품 보는인원 확인 중...');
+  console.log('[3/5] 각 상품 보는인원 확인 중... (크롬 수집 결과 읽기)');
   const stamp = nowKST();
   const all = [];
+  // [수정16] 무신사에 직접 묻지 않고 '브라우저_수집' 탭을 한 번 읽어 둡니다.
+  const browserCache = await loadBrowserCache(sheets, SPREADSHEET_ID);
 
   for (let i = 0; i < uniqueProducts.length; i++) {
     const { code, name, season } = uniqueProducts[i];
-    const viewers = await checkViewer(page, code);
+    const viewers = viewerFromBrowser(browserCache, code); // [수정16]
     const like = likeMap.has(code) ? likeMap.get(code) : null;
 
     const prev = prevMap.get(code);
@@ -764,14 +696,12 @@ async function main() {
     });
   }
 
-  // [수정14] 보는 사람 수가 어느 방법으로 몇 개 수집됐는지 요약 (문제 생기면 여기부터 보세요)
+  // [수정16] 보는 사람 수 결과 요약 (문제 생기면 여기부터 보세요)
+  //   성공: 크롬이 50분 안에 확인한 값 / 오래됨: 크롬 수집이 멈춤 / 없음: 크롬이 아직 확인 안 한 상품 / 실패: 크롬도 확인 실패
   console.log(
-    `[진단] 보는 사람 수 결과: API ${viewerStats.api}개 / 페이지응답 ${viewerStats.network}개 / ` +
-    `화면글자 ${viewerStats.dom}개 / 실패 ${viewerStats.fail}개 (전체 ${uniqueProducts.length}개)`
+    `[진단] 보는 사람 수 결과: 성공 ${viewerStats.ok}개 / 오래됨 ${viewerStats.stale}개 / ` +
+    `없음 ${viewerStats.missing}개 / 실패 ${viewerStats.error}개 (전체 ${uniqueProducts.length}개)`
   );
-  if (uniqueProducts.length > 0 && viewerStats.fail === uniqueProducts.length) {
-    console.log('   [경고] 보는 사람 수를 하나도 못 읽었어요. 바로 위 [진단] 줄의 status/응답 내용을 확인해 주세요.');
-  }
 
   // ─── 사라진 상품 / 돌아온 상품 판정 ───────────────────────
   console.log('[4/5] 사라진 상품 확인 중...');
@@ -807,7 +737,7 @@ async function main() {
     );
 
     for (const [code, prev] of disappeared) {
-      const reason = await classifyMissing(page, code);
+      const reason = await classifyMissing(page, code, browserCache); // [수정16] 크롬 수집 결과 우선
       const entry = {
         name: prev.name || code,
         date: stamp.date,
@@ -943,10 +873,35 @@ const ko={SALE:'판매중',SOLDOUT:'전체 품절',STOP_SALE:'판매 중지',GON
 const safeJSON=(v,def=null)=>{try{return JSON.parse(v);}catch{return def;}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function request(endpoint,body){for(let attempt=0;attempt<3;attempt++){try{const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),15000);let res;try{res=await fetch(endpoint,{method:body?'POST':'GET',headers:{...HEAD,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,signal:controller.signal});}finally{clearTimeout(timer);}if(res.status===404)return {gone:true};if([429,500,502,503,504].includes(res.status)&&attempt<2){await sleep(700*(attempt+1));continue;}if(!res.ok)return {error:`HTTP ${res.status}`};const json=await res.json();return {data:json.data};}catch(e){if(attempt===2)return {error:e.message};await sleep(700*(attempt+1));}}}
-async function getProduct(g,cache){const detail=await request(API+g);if(detail.error)return {error:detail.error};if(detail.gone||!detail.data)return {name:g,status:'GONE',sizes:{},cache};const d=detail.data;let status=d.goodsSaleType||'UNKNOWN';if(status==='SALE'&&d.isOutOfStock)status='SOLDOUT';const saleType=d.goodsSaleType||'SALE';let options=cache&&cache.saleType===saleType&&Date.now()-cache.t<3600000?cache.items:null;
-if(!options){const r=await request(`${API}${g}/options?goodsSaleType=${encodeURIComponent(saleType)}`);if(r.error||r.gone)return {error:r.error||'옵션 조회 실패'};options=((r.data||{}).optionItems||[]).filter(x=>!x.isDeleted).map(x=>({no:x.no,label:(x.optionValues||[]).map(v=>v.name).join(' / ')||x.managedCode||String(x.no),values:x.optionValueNos||[],active:x.activated!==false}));cache={saleType,t:Date.now(),items:options};}
-const sizes={};if(options.length){const inv=await request(`${API}${g}/options/v2/prioritized-inventories`,{optionValueNos:options.flatMap(x=>x.values)});if(inv.error||inv.gone)return {error:inv.error||'재고 조회 실패'};const stock=new Map((inv.data||[]).map(x=>[String(x.productVariantId),x.outOfStock===false]));for(const o of options)sizes[o.label]=o.active&&stock.get(String(o.no))===true;}
-return {name:d.goodsNm||g,status,sizes,cache};}
+// [수정16-브라우저수집] 품절 판정에 쓰는 상품 정보도 무신사에 직접 묻지 않고(403 차단)
+//   크롬이 적어 둔 '브라우저_수집' 탭의 데이터로 만듭니다.
+//   판정 규칙(판매 상태, 옵션별 재고 → 사이즈 품절)은 예전 코드와 똑같습니다.
+//   예전 직접 호출 코드(request)는 참고용으로만 남겨 두고 더 이상 쓰지 않습니다.
+async function getProduct(g){
+  const cache=browserCachePromise?await browserCachePromise:new Map();
+  const c=cache.get(g);
+  if(!c)return {error:'크롬 수집 데이터 없음'};
+  if(!isFresh(c))return {error:`크롬 수집 데이터가 오래됨 (${c.t||'시각 없음'})`};
+  const s=c.stock;
+  if(!s)return {error:'크롬 수집에 품절 데이터 없음'};
+  if(s.error)return {error:`크롬 수집 실패: ${s.error}`};
+  if(s.gone||!s.detail)return {name:g,status:'GONE',sizes:{},cache:null}; // 상품 페이지 404 = 삭제됨
+  const d=s.detail;
+  let status=d.goodsSaleType||'UNKNOWN';
+  if(status==='SALE'&&d.isOutOfStock)status='SOLDOUT';                  // 판매중인데 전체 재고 없음 = 전체 품절
+  const options=(s.options||[]).filter(x=>!x.isDeleted).map(x=>({        // 옵션 이름 만들기 (예: "블랙 / L")
+    no:x.no,
+    label:(x.optionValues||[]).map(v=>v.name).join(' / ')||x.managedCode||String(x.no),
+    active:x.activated!==false,
+  }));
+  const sizes={};
+  if(options.length){
+    // 재고: productVariantId(=옵션 번호)별로 outOfStock이 false면 "재고 있음"
+    const stock=new Map((s.inventory||[]).map(x=>[String(x.productVariantId),x.outOfStock===false]));
+    for(const o of options)sizes[o.label]=o.active&&stock.get(String(o.no))===true;
+  }
+  return {name:d.goodsNm||g,status,sizes,cache:null};
+}
 function issue(st,w,sizeRemind){if(st.status==='STAND_BY_SALE'||st.status==='UNKNOWN')return null;if(st.status!=='SALE')return '🚫 '+(ko[st.status]||st.status);if(!sizeRemind)return null;const missing=Object.keys(st.sizes||{}).filter(k=>watched(w,k)&&!st.sizes[k]);return missing.length?'❌ '+missing.join(', ')+' 품절':null;}
 function diff(old,cur,w,restock){const out=[];if(old.status!==cur.status){if(cur.status==='SALE'){if(restock)out.push('✅ 판매 재개');}else out.push('🚫 '+(ko[cur.status]||cur.status));}if(cur.status==='GONE')return out;for(const [k,v] of Object.entries(cur.sizes||{})){if(!watched(w,k))continue;if(old.sizes?.[k]===true&&!v)out.push(`❌ ${k} 품절`);else if(old.sizes?.[k]===false&&v&&restock)out.push(`✅ ${k} 재입고`);}for(const [k,v] of Object.entries(old.sizes||{})){if(!(k in cur.sizes)&&v&&old.status!=='GONE'&&watched(w,k))out.push(`❌ ${k} 옵션 삭제`);}return out;}
 async function main(){if(!ID||!process.env.GOOGLE_SERVICE_ACCOUNT_JSON)throw Error('GOOGLE_SERVICE_ACCOUNT_JSON / VIEWER_SPREADSHEET_ID 필수');const credentials=JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);const auth=new google.auth.GoogleAuth({credentials,scopes:['https://www.googleapis.com/auth/spreadsheets']});const sheets=google.sheets({version:'v4',auth});const meta=await sheets.spreadsheets.get({spreadsheetId:ID});const byName=new Map((meta.data.sheets||[]).map(x=>[x.properties.title,x.properties.sheetId]));const needed=[NAMES.log,NAMES.state,NAMES.seasons,NAMES.owners,NAMES.registry,NAMES.pending,NAMES.history];const missing=needed.filter(n=>!byName.has(n));if(missing.length){const r=await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:missing.map(title=>({addSheet:{properties:{title}}}))}});for(const s of r.data.replies)byName.set(s.addSheet.properties.title,s.addSheet.properties.sheetId);}
@@ -1071,6 +1026,7 @@ console.log('[진단] 상품등록:', JSON.stringify({total:productRows.length, 
 console.log('[진단] 6885281:', JSON.stringify(productRows.find(r=>r.goodsNo==='6885281')||{message:'상품등록에서 번호를 찾지 못함'}));
 if(!candidate.length) console.warn('[진단] 실제 조회 대상 0개: 시즌 ON, 상품 감시 ON, 시즌 26FW, 상품번호 조건을 확인하세요.');
 const fetched=new Map();
+await loadBrowserCache(sheets,ID); // [수정16] 크롬 수집 결과를 먼저 읽어 둠 (getProduct가 여기서 꺼내 씀)
 for(const g of [...new Set(candidate.map(r=>r.goodsNo))]){
   const cur=await getProduct(g,state.get(g)?.cache);
   fetched.set(g,cur);
