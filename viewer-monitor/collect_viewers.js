@@ -236,34 +236,144 @@ async function fetchLikes(codes) {
 //   API 실패 시 상세페이지 배지를 최대 8초 기다려 읽고,
 //   그래도 모르면 0이 아니라 null(빈칸)로 남겨서 "0명"과 "확인실패"를 구분합니다.
 // ─────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────
+// [수정14-보는사람수] 위 방식 점검 결과 문제점과 바꾼 내용
+//   문제① 1순위 API를 "브라우저 페이지 안(page.evaluate)"에서 불렀음.
+//     페이지 주소(www.musinsa.com)와 API 주소(goods-detail.musinsa.com)가 달라서
+//     브라우저 보안 규칙(CORS: 다른 주소로 요청할 때 브라우저가 막는 규칙)에 걸려
+//     'Failed to fetch'로 실패할 수 있음. credentials:'include'(쿠키 같이 보내기)가 있으면 더 엄격히 막힘.
+//     → 같은 파일의 품절 모니터와 좋아요 수집은 "Node에서 직접" 무신사 서버를 불러서 잘 되고 있음.
+//   문제② 1순위가 실패하면 상품마다 상세페이지를 열고 최대 8초씩 기다림.
+//     상품이 많으면 실행 시간이 크게 늘어 GitHub Actions 시간 제한에 걸리고,
+//     시트 기록 단계([5/5]) 전에 작업이 끊길 수 있음.
+//   문제③ 배지 글자 정규식이 쉼표 숫자("1,234명")를 못 읽었음.
+//   문제④ 응답 모양이 조금만 달라도 조용히 실패하고, 진단 로그는 처음 3건만 찍혀 원인 파악이 어려웠음.
+//
+//   바꾼 방식 (위에서부터 차례로 시도, 성공하면 바로 끝):
+//     1순위: Node에서 직접 API 호출 (품절 모니터와 같은 방식 → CORS 문제 없음)
+//     2순위: 상세페이지를 열고, 페이지가 스스로 부르는 page-view 응답을 가로채서 숫자 읽기
+//     3순위: 화면 글자에서 "N명이 보고 있어요 / 보는 중" 찾기 (쉼표 숫자 지원)
+//     전부 실패하면 null(빈칸). 0명과 "확인 실패"를 구분하기 위함.
+//   시간 보호: 2·3순위(브라우저 방식)가 10번 연속 실패하면 이번 회차 나머지는 1순위만 시도.
+//   진단: 3단계가 끝나면 "어느 방법으로 몇 개 성공/실패" 요약을 로그에 찍음.
+// ─────────────────────────────────────────────────────────
 const VIEWER_API = (code) => `https://goods-detail.musinsa.com/api2/goods/${code}/page-view`;
-let viewerFailLogged = 0;
+// 품절 모니터에서 이미 잘 동작하는 헤더와 같은 형태 (일반 크롬처럼 보이게)
+const VIEWER_HEADERS = {
+  Accept: 'application/json',
+  Referer: 'https://www.musinsa.com/',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+};
+const VIEWER_BROWSER_GIVEUP = 10; // 브라우저 방식 연속 실패 허용 횟수
+// 성공/실패 집계표 (로그 요약용)
+const viewerStats = { api: 0, network: 0, dom: 0, fail: 0, browserFailStreak: 0, browserSkipped: false, diagLogged: 0 };
 
-async function checkViewer(page, code) {
-  // 1순위: 무신사 페이지 안에서 API 호출 (브라우저 쿠키·헤더 그대로 사용)
-  try {
-    const r = await page.evaluate(async (url) => {
-      const res = await fetch(url, { credentials: 'include', headers: { Accept: 'application/json' } });
-      return { status: res.status, body: res.ok ? await res.json() : null };
-    }, VIEWER_API(code));
-    const n = r.body?.data?.goodsPageViewCount;
-    if (typeof n === 'number') return n;
-    if (viewerFailLogged++ < 3) console.log(`   [진단] ${code} 시청자 API 응답 status=${r.status}`);
-  } catch (e) {
-    if (viewerFailLogged++ < 3) console.log(`   [진단] ${code} 시청자 API 호출 실패: ${e.message}`);
+// 진단 로그는 최대 8건까지만 (로그가 너무 길어지지 않게)
+function viewerDiag(msg) {
+  if (viewerStats.diagLogged++ < 8) console.log(`   [진단] ${msg}`);
+}
+
+// 응답(JSON)에서 보는 사람 수 숫자를 꺼냄.
+//   무신사가 이름을 살짝 바꿔도 찾을 수 있게 후보 이름을 여러 개 확인합니다.
+//   숫자가 "72"처럼 글자로 와도 numOrNull이 숫자로 바꿔 줍니다.
+function extractViewerCount(json) {
+  const d = json?.data ?? json;
+  const candidates = [
+    d?.goodsPageViewCount, // 기존에 확인된 이름
+    d?.pageViewCount,
+    d?.viewCount,
+    d?.count,
+    typeof d === 'number' ? d : undefined,
+  ];
+  for (const v of candidates) {
+    const n = numOrNull(v);
+    if (n !== null && n >= 0) return n;
   }
+  return null;
+}
 
-  // 2순위: 상세페이지 배지 읽기 (나타날 때까지 최대 8초 대기)
+// 1순위: Node에서 직접 API 호출 (최대 2번 시도, 한 번에 10초 제한)
+async function fetchViewerApi(code) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const controller = new AbortController();               // 10초 넘으면 요청을 끊기 위한 장치
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(VIEWER_API(code), { headers: VIEWER_HEADERS, signal: controller.signal });
+      const text = await res.text();                        // 실패 원인 확인용으로 글자 그대로 먼저 받음
+      if (res.ok) {
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* JSON이 아니면 아래에서 진단 로그 */ }
+        const n = extractViewerCount(json);
+        if (n !== null) return n;
+        viewerDiag(`${code} API 응답은 성공(200)인데 숫자를 못 찾음 → 응답 앞부분: ${text.slice(0, 200)}`);
+        return null;                                        // 응답 모양 문제는 재시도해도 같으므로 바로 종료
+      }
+      viewerDiag(`${code} API 응답 status=${res.status} → 응답 앞부분: ${text.slice(0, 120)}`);
+      // 429(요청 너무 많음)·5xx(서버 일시 오류)만 다시 시도, 나머지(403 차단 등)는 바로 종료
+      if (![429, 500, 502, 503, 504].includes(res.status)) return null;
+    } catch (e) {
+      viewerDiag(`${code} API 호출 실패(${attempt}회차): ${e.name === 'AbortError' ? '10초 시간 초과' : e.message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+    await new Promise((r) => setTimeout(r, 800 * attempt)); // 잠깐 쉬었다가 재시도
+  }
+  return null;
+}
+
+// 2·3순위: 상세페이지를 열어서 읽기
+async function readViewerFromPage(page, code) {
+  // 2순위 준비: 페이지를 열기 "전에" page-view 응답을 기다리도록 걸어 둠
+  //   (열고 나서 기다리면 이미 지나간 응답을 놓칠 수 있기 때문)
+  const netPromise = page
+    .waitForResponse((res) => res.url().includes(`/goods/${code}/page-view`), { timeout: 12000 })
+    .then(async (res) => (res.ok() ? extractViewerCount(await res.json().catch(() => null)) : null))
+    .catch(() => null);
+
   try {
     await page.goto(productUrl(code), { waitUntil: 'domcontentloaded', timeout: 20000 });
-    const badge = page.getByText(/\d+\s*명이\s*보고\s*있어요/).first();
-    await badge.waitFor({ timeout: 8000 });
-    const m = (await badge.innerText()).match(/(\d+)\s*명이/);
-    return m ? parseInt(m[1], 10) : null;
   } catch (e) {
-    console.log(`   [경고] ${code} 시청자 확인 실패 (빈칸 기록): ${e.message.split('\n')[0]}`);
-    return null; // ★ 0이 아니라 null: "아무도 안 봄"과 "못 읽음"을 구분
+    viewerDiag(`${code} 상세페이지 열기 실패: ${e.message.split('\n')[0]}`);
   }
+
+  const fromNet = await netPromise;
+  if (fromNet !== null) return { n: fromNet, via: 'network' };
+
+  // 3순위: 화면 전체 글자에서 "N명이 보고 있어요" 또는 "N명이 보는 중" 찾기 (최대 4초, 0.5초마다 확인)
+  //   ([\d,]+) → 쉼표가 들어간 숫자(1,234)도 읽음
+  const fromDom = await page
+    .waitForFunction(() => {
+      const m = (document.body?.innerText || '').match(/([\d,]+)\s*명이?\s*(보고|보는)/);
+      return m ? m[1] : null;
+    }, null, { timeout: 4000, polling: 500 })
+    .then((h) => h.jsonValue())
+    .catch(() => null);
+  const n = numOrNull(fromDom);
+  if (n !== null) return { n, via: 'dom' };
+  return null;
+}
+
+async function checkViewer(page, code) {
+  // 1순위
+  const fromApi = await fetchViewerApi(code);
+  if (fromApi !== null) { viewerStats.api++; return fromApi; }
+
+  // 2·3순위 (연속 실패로 꺼진 상태가 아닐 때만)
+  if (!viewerStats.browserSkipped) {
+    const r = await readViewerFromPage(page, code);
+    if (r) {
+      viewerStats[r.via]++;
+      viewerStats.browserFailStreak = 0;
+      return r.n;
+    }
+    if (++viewerStats.browserFailStreak >= VIEWER_BROWSER_GIVEUP) {
+      viewerStats.browserSkipped = true;
+      console.log(`   [경고] 상세페이지 방식이 ${VIEWER_BROWSER_GIVEUP}번 연속 실패 → 실행 시간 보호를 위해 이번 회차 남은 상품은 API만 시도합니다.`);
+    }
+  }
+
+  viewerStats.fail++;
+  return null; // ★ 0이 아니라 null: "아무도 안 봄"과 "못 읽음"을 구분
 }
 
 // 리스팅에서 사라진 상품이 "품절"인지 다른 사유인지 상세페이지로 판별
@@ -644,12 +754,23 @@ async function main() {
     const todayDelta = (like !== null && todayBase !== null) ? like - todayBase : null;
 
     const likeLog = like === null ? '?' : `♥${like}${delta !== null ? `(${signed(delta)})` : ''}`;
-    console.log(`   (${i + 1}/${uniqueProducts.length}) ${code} ${name} -> ${viewers}명  ${likeLog}`);
+    // [수정14] 실패(null)일 때 "null명" 대신 "확인실패"로 표시
+    const viewerLog = viewers === null ? '보는사람 확인실패' : `${viewers}명`;
+    console.log(`   (${i + 1}/${uniqueProducts.length}) ${code} ${name} -> ${viewerLog}  ${likeLog}`);
 
     all.push({
       code, name, season, viewers, like, prevLike, delta, todayBase, todayDelta,
       date: stamp.date, time: stamp.time, url: productUrl(code),
     });
+  }
+
+  // [수정14] 보는 사람 수가 어느 방법으로 몇 개 수집됐는지 요약 (문제 생기면 여기부터 보세요)
+  console.log(
+    `[진단] 보는 사람 수 결과: API ${viewerStats.api}개 / 페이지응답 ${viewerStats.network}개 / ` +
+    `화면글자 ${viewerStats.dom}개 / 실패 ${viewerStats.fail}개 (전체 ${uniqueProducts.length}개)`
+  );
+  if (uniqueProducts.length > 0 && viewerStats.fail === uniqueProducts.length) {
+    console.log('   [경고] 보는 사람 수를 하나도 못 읽었어요. 바로 위 [진단] 줄의 status/응답 내용을 확인해 주세요.');
   }
 
   // ─── 사라진 상품 / 돌아온 상품 판정 ───────────────────────
