@@ -1,26 +1,30 @@
 # ============================================================
-# 좋아요·실시간 보는 사람 수 + 품절(옵션) 통합 모니터링 — 회사 PC(self-hosted runner) 실행판
-#
-# [수정15-회사PC] 2026-11-18 변경 내용 ("[수정15"로 검색하면 바뀐 곳을 모두 찾을 수 있어요)
-#   - 무신사가 GitHub 서버(데이터센터)에서 오는 상품상세 요청을 403으로 차단해서
-#     실행 장소를 GitHub 서버 → 회사 PC(runner 이름: company-pc)로 옮겼습니다.
-#   - 회사 PC는 평일 업무시간에만 켜져 있으므로, 자동 실행도 그 시간에만 합니다.
-#     (PC가 꺼진 시간에 예약을 걸어 두면, 실행이 줄을 서서 기다리다가
-#      PC를 켜는 순간 몰려서 돌기 때문에 아예 예약하지 않습니다.)
-#   - 그래서 밤·주말의 좋아요/보는 사람 수 기록은 비게 됩니다. (사용자 확인 완료)
-#
-# - 한국시간 평일 09:07~18:37, 30분마다 : MONITOR_MODE=both (보는 사람 수 → 품절 순서로 둘 다)
-# - 품절 슬랙 허용 시간은 코드의 STOCK_SLACK_HOURS에서 한 번 더 거릅니다. (점심시간 등)
+# 좋아요·실시간 보는 사람 수 + 품절(옵션) 통합 모니터링 — 이 파일 하나로 자동 실행
+# - 30분마다 24시간 실행 (매시 7분/37분, 정시는 GitHub 혼잡으로 밀려서 피함)
+# - 한국시간 평일 09:07~18:37 : MONITOR_MODE=both  (보는 사람 수 → 품절 순서로 둘 다)
+# - 그 외 시간(평일 밤·새벽, 주말 종일) : MONITOR_MODE=viewer (보는 사람 수만)
+# - 품절 슬랙 허용 시간은 코드의 STOCK_SLACK_HOURS에서 한 번 더 거릅니다.
 # - 수동 실행(Run workflow)은 mode 선택 가능 (기본 both).
+#
+# [수정16-브라우저수집] 2026-11-18
+#   - 회사 PC 실행(self-hosted)을 그만두고 다시 GitHub 서버에서 24시간 실행합니다.
+#     (회사 PC에서도 무신사가 똑같이 막아서 옮긴 의미가 없었음)
+#   - 보는 사람 수·품절 정보는 노트북 크롬의 수집기(Tampermonkey)가 매시 00분/30분에 확인해
+#     시트 '브라우저_수집' 탭에 적어 두고, 이 실행(매시 07분/37분)이 그 탭을 읽어 기록합니다.
+#   - 크롬이 꺼져 있는 시간(밤·주말 등)에는 보는 사람 수가 빈칸, 품절은 "조회 실패"로 처리되어
+#     잘못된 알림은 가지 않습니다. 좋아요는 예전처럼 24시간 쌓입니다.
 # ============================================================
 name: 실시간 관심고객수 + 품절 통합 모니터링
 
 on:
   schedule:
   # (UTC 기준 cron, 한국시간 = UTC+9)
-  # [수정15] 평일 업무시간 하나만 남김: UTC 0~9시 = 한국시간 09~18시, 매시 7분/37분, 월~금
-  #          (정시는 GitHub 혼잡으로 밀리기 쉬워서 7분/37분 사용 — 기존 규칙 유지)
+  # 1) 한국시간 평일 09:07~18:37 → both (보는 사람 수 + 품절)
   - cron: '7,37 0-9 * * 1-5'
+  # 2) 한국시간 매일 19:07~다음날 08:37 → viewer (보는 사람 수만)
+  - cron: '7,37 10-23 * * *'
+  # 3) 한국시간 토·일 09:07~18:37 → viewer (보는 사람 수만)
+  - cron: '7,37 0-9 * * 0,6'
   workflow_dispatch:
     inputs:
       mode:
@@ -33,46 +37,39 @@ on:
           - stock
           - viewer
 
-# 같은 시트를 쓰는 실행은 모두 같은 그룹 → 동시에 두 개가 시트를 덮어쓰지 않게 줄 세움
+# 같은 시트를 쓰는 워크플로는 모두 같은 그룹 → 동시에 두 개가 시트를 덮어쓰지 않게 줄 세움
 concurrency:
   group: musinsa-integrated-monitor
   cancel-in-progress: false
 
 jobs:
   check-monitor:
-    # [수정15] GitHub 서버(ubuntu-latest) 대신 회사 윈도우 PC에서 실행
-    #   self-hosted, Windows, X64 = 회사 PC runner에 자동으로 붙은 이름표 3개
-    runs-on: [self-hosted, Windows, X64]
-    # 멈춘 실행이 그룹을 오래 막지 않도록 25분에서 강제 종료 (기존 유지)
+    # [수정16] 다시 GitHub 서버에서 실행 (회사 PC 아님)
+    runs-on: ubuntu-latest
+    # 멈춘 실행이 그룹을 6시간 동안 막지 않도록 25분에서 강제 종료
     timeout-minutes: 25
     permissions:
       contents: read
     defaults:
       run:
-        # [수정15] 윈도우 기본 명령창(PowerShell)을 쓰도록 명시
-        shell: cmd
         working-directory: viewer-monitor
     steps:
       - name: 저장소 코드 가져오기
         uses: actions/checkout@v4
-      - name: Node.js 준비
+      - name: Node.js 설치
         uses: actions/setup-node@v4
         with:
-          # [수정15] 20 → 24 (20은 지원 종료된 버전이라 최신 안정판 LTS로 변경)
+          # [수정16] 20 → 24 (20은 지원 종료된 버전)
           node-version: '24'
       - name: 패키지 설치
         run: npm install
       - name: Playwright 브라우저 설치
-        # [수정15] --with-deps 제거: 리눅스 전용 추가 설치 옵션이라 윈도우에는 필요 없음
-        #   이미 설치돼 있으면 몇 초 만에 건너뜁니다.
-        run: npx playwright install chromium
+        run: npx playwright install --with-deps chromium
       - name: 통합 모니터링 실행
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           VIEWER_SPREADSHEET_ID: ${{ vars.OPERATING_SPREADSHEET_ID }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_VIEWER }}
           SLACK_WEBHOOK_STOCK: ${{ secrets.SLACK_WEBHOOK_STOCK }}
-          # [수정15] 예약 실행은 이제 평일 업무시간뿐이라 항상 both.
-          #   수동 실행이면 고른 mode, 예약 실행이면 both.
-          MONITOR_MODE: ${{ github.event.inputs.mode || 'both' }}
+          MONITOR_MODE: ${{ github.event.inputs.mode || (github.event.schedule == '7,37 0-9 * * 1-5' && 'both') || 'viewer' }}
         run: node collect_viewers.js
