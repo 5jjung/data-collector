@@ -834,9 +834,16 @@ async function main() {
 //     · 무신사는 누적 구매가 적으면(약 50개 미만) 0 으로 숨김 → '숨김'
 //     · 0 → 숫자로 바뀐 날은 공개된 것이지 판매가 아님 → '공개'
 //   50분 넘은 크롬 수집 값은 쓰지 않습니다 (다른 기록과 같은 규칙).
+//   [수정19] 수집기 v1.2.0부터 같은 줄에 가격·딱지·리뷰·배송·카테고리와
+//   세부 카테고리 실시간 순위(TOP100, 밖이면 빈칸)도 같이 적습니다. (그날 마지막 값)
 // ─────────────────────────────────────────────────────────
 const SALES_SHEET = '누적_구매조회';
-const SALES_HEADER = ['날짜', '상품번호', '상품명', '누적 구매수', '누적 조회수', '하루 판매', '하루 조회', '마지막 확인'];
+const SALES_HEADER = [
+  '날짜', '상품번호', '상품명', '누적 구매수', '누적 조회수', '하루 판매', '하루 조회', '마지막 확인',
+  '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점', '배송', '출고 예정', '도착 예정', '품절임박',
+  '카테고리', '카테고리 순위',
+];
+const SALES_LAST_COL = String.fromCharCode(64 + SALES_HEADER.length); // U
 
 function dailyDiff(cur, prev, hideZero) {
   if (cur === null || prev === null) return '';
@@ -845,33 +852,79 @@ function dailyDiff(cur, prev, hideZero) {
   return cur - prev;
 }
 
+// [수정19] 세부 카테고리 실시간 랭킹 (전체 탭 199, TOP100) → Map(카테고리코드 → Map(상품번호 → 순위))
+//   랭킹 API는 서버에서도 열려 있어 크롬 없이 바로 부릅니다. 실패하면 그 카테고리만 빈칸.
+async function fetchCategoryRanks(codes) {
+  const out = new Map();
+  for (const code of codes) {
+    try {
+      const url = 'https://api.musinsa.com/api2/hm/v5/pans/ranking/sections/199' +
+        `?storeCode=musinsa&gf=A&ageBand=AGE_BAND_ALL&period=REALTIME&categoryCode=${encodeURIComponent(code)}`;
+      const res = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+        },
+      });
+      if (!res.ok) { console.log(`   [경고] 카테고리 ${code} 랭킹 ${res.status}`); continue; }
+      const ranks = new Map();
+      const walk = (o) => {
+        if (Array.isArray(o)) return o.forEach(walk);
+        if (!o || typeof o !== 'object') return;
+        const id = o.onClickLike?.productId; // 응답 모양이 자주 바뀌어서 {rank, productId} 짝을 훑어서 찾음
+        if (typeof o.rank === 'number' && id) ranks.set(String(id), o.rank);
+        Object.values(o).forEach(walk);
+      };
+      walk(await res.json());
+      out.set(code, ranks);
+    } catch (e) {
+      console.log(`   [경고] 카테고리 ${code} 랭킹 실패: ${e.message}`);
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return out;
+}
+
 async function writeSalesDaily(sheets, products, cache, stamp) {
   const fresh = [];
   for (const p of products) {
     const c = cache.get(p.code);
-    const s = c && isFresh(c) && c.stock && typeof c.stock === 'object' ? c.stock.stat : null;
-    if (!s) continue;
+    const st = c && isFresh(c) && c.stock && typeof c.stock === 'object' ? c.stock : null;
+    if (!st) continue;
+    const s = st.stat || {};
+    const d = st.detail || {};
     const buy = numOrNull(s.purchaseTotal);
     const view = numOrNull(s.pageViewTotal);
-    if (buy === null && view === null) continue;
-    fresh.push({ code: p.code, name: p.name, buy, view });
+    if (buy === null && view === null && !d.price) continue;
+    fresh.push({ code: p.code, name: p.name || d.goodsNm || '', buy, view, d });
   }
   if (!fresh.length) {
     console.log(`   -> '${SALES_SHEET}': 크롬 수집에 누적 구매·조회 값이 없어 건너뜀 (수집기 v1.1.0 설치 전이면 정상)`);
     return;
   }
 
+  // 카테고리 순위
+  const catCodes = [...new Set(fresh.map((f) => f.d.category?.code).filter(Boolean))];
+  const catRanks = catCodes.length ? await fetchCategoryRanks(catCodes) : new Map();
+  const rankOf = (f) => {
+    const code = f.d.category?.code;
+    if (!code || !catRanks.has(code)) return '';
+    return catRanks.get(code).get(String(f.code)) ?? '';
+  };
+
   await ensureSheets(sheets, [SALES_SHEET]);
   const res = await sheets.spreadsheets.values.get({
-    spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A1:H`, valueRenderOption: 'UNFORMATTED_VALUE',
+    spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A1:${SALES_LAST_COL}`, valueRenderOption: 'UNFORMATTED_VALUE',
   });
   const rows = res.data.values || [];
-  if (!rows.length) {
+  const head = rows[0] || [];
+  if (!rows.length || SALES_HEADER.some((h, i) => head[i] !== h)) {
+    // 비어 있거나 v1.1.0 때 만든 8칸 제목줄이면 새 제목줄로 바꿈 (앞 8칸 순서는 같음)
     await sheets.spreadsheets.values.update({
       spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A1`,
       valueInputOption: 'RAW', requestBody: { values: [SALES_HEADER] },
     });
-    rows.push(SALES_HEADER);
+    if (!rows.length) rows.push(SALES_HEADER); else rows[0] = SALES_HEADER;
   }
 
   // 오늘 줄 위치 / 상품별 직전 기록일 값
@@ -888,18 +941,26 @@ async function writeSalesDaily(sheets, products, cache, stamp) {
     if (!old || date >= old.date) prev.set(code, { date, buy: numOrNull(r[3]), view: numOrNull(r[4]) });
   }
 
+  const v = (x) => (x === null || x === undefined ? '' : x);
   const updates = [];
   const appends = [];
   for (const f of fresh) {
     const pv = prev.get(f.code);
+    const d = f.d;
     const row = [
-      stamp.date, f.code, f.name || '', f.buy ?? '', f.view ?? '',
+      stamp.date, f.code, f.name, v(f.buy), v(f.view),
       pv ? dailyDiff(f.buy, pv.buy, true) : '',
       pv ? dailyDiff(f.view, pv.view, false) : '',
       `${stamp.date} ${stamp.time}`,
+      v(d.price?.normal), v(d.price?.sale), v(d.price?.discountRate), v(d.price?.final),
+      (d.labels || []).join('·'),
+      v(d.review?.count), v(d.review?.score),
+      v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
+      d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
+      v(d.category?.name), rankOf(f),
     ];
     const at = todayRow.get(f.code);
-    if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:H${at}`, values: [row] });
+    if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:${SALES_LAST_COL}${at}`, values: [row] });
     else appends.push(row);
   }
   if (updates.length) {
@@ -909,11 +970,12 @@ async function writeSalesDaily(sheets, products, cache, stamp) {
   }
   if (appends.length) {
     await sheets.spreadsheets.values.append({
-      spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A:H`,
+      spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A:${SALES_LAST_COL}`,
       valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS', requestBody: { values: appends },
     });
   }
-  console.log(`   -> '${SALES_SHEET}' 탭: 오늘 줄 갱신 ${updates.length}개 · 새 줄 ${appends.length}개`);
+  const ranked = fresh.filter((f) => rankOf(f) !== '').length;
+  console.log(`   -> '${SALES_SHEET}' 탭: 오늘 줄 갱신 ${updates.length}개 · 새 줄 ${appends.length}개 · 카테고리 순위 ${ranked}개 (카테고리 ${catCodes.length}곳)`);
 }
 
 // 실행 진입점은 파일 맨 아래의 통합 실행 관리자가 담당합니다.
