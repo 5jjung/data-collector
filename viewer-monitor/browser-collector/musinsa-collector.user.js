@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         무신사 보는사람수·품절 크롬 수집기 (코드그라피)
 // @namespace    codegraphy-musinsa-monitor
-// @version      1.0.1
-// @description  열어 둔 무신사 탭에서 30분마다 보는 사람 수·판매 상태·옵션 재고를 확인해 구글 시트로 보냅니다.
+// @version      1.1.0
+// @description  열어 둔 무신사 탭에서 30분마다 보는 사람 수·판매 상태·옵션 재고·누적 구매/조회 수를 확인해 구글 시트로 보냅니다.
 // @match        https://www.musinsa.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -216,6 +216,18 @@
     return { detail, options: items, inventory };
   }
 
+  // 누적 구매수·누적 조회수 [1.1.0]
+  //   → stock.stat 에 넣어 보내면 collect_viewers.js 가 '누적_구매조회' 탭에 하루 한 줄로 기록합니다.
+  //   실패해도 다른 값(보는 사람 수·품절)에는 영향 없이 그냥 빠집니다.
+  async function getStat(code) {
+    const r = await musinsa('GET', `${API}${code}/stat`);
+    const d = parse(r.text)?.data;
+    if (r.status !== 200 || !d) return null;
+    const buy = typeof d.purchaseTotal === 'number' ? d.purchaseTotal : null;
+    const view = typeof d.pageViewTotal === 'number' ? d.pageViewTotal : null;
+    return buy === null && view === null ? null : { purchaseTotal: buy, pageViewTotal: view };
+  }
+
   // ─────────────────────────────────────────────────────────
   // 한 회차 수집
   // ─────────────────────────────────────────────────────────
@@ -246,6 +258,11 @@
       }
       // 판매 상태는 모든 상품, 옵션·재고는 품절 감시 대상만
       item.stock = await getStock(code, stockSet.has(code));
+      // 누적 구매·조회 [1.1.0]: 상세가 정상으로 온 상품만 (삭제·오류 상품은 건너뜀)
+      if (item.stock && item.stock.detail) {
+        const st = await getStat(code);
+        if (st) item.stock.stat = st;
+      }
       items.push(item);
 
       // 처음부터 계속 막히면 서버를 괴롭히지 않도록 바로 중단
