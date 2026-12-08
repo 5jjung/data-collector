@@ -799,6 +799,9 @@ async function main() {
   if (all.some(p => p.like !== null)) await writeSnapshot(sheets, [...all, ...carried]);
   else console.warn('[경고] 좋아요 API 데이터 0개: 기존 좋아요 스냅샷 보존');
   await writeMissing(sheets, missingMap);
+  // [수정17] 누적 구매수·누적 조회수 하루 기록 (실패해도 아래 알림은 계속)
+  try { await writeSalesDaily(sheets, all, browserCache, stamp); }
+  catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
 
   // 보는인원은 기준 미달이지만 좋아요가 확 붙은 상품
   const spikes = all.filter(
@@ -819,6 +822,98 @@ async function main() {
   // [수정3] 상품등록 D열/시즌설정 읽기 (읽기만 하고 절대 쓰지 않음)
   const watch = await readWatchStatus(sheets);
   await sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp, watch });
+}
+
+// ─────────────────────────────────────────────────────────
+// [수정17] 누적 구매수·누적 조회수 → '누적_구매조회' 탭 (2026-12-08)
+//   크롬 수집기(v1.1.0~)가 상품 상세와 함께 /stat 을 받아
+//   '브라우저_수집' D열 JSON 안의 stat: { purchaseTotal, pageViewTotal } 로 넣어 줍니다.
+//   상품·날짜마다 한 줄. 같은 날에는 30분마다 그 줄을 최신 값으로 덮어씁니다
+//   (그래서 하루가 끝나면 그 줄 = 그날 마지막 값).
+//   하루 판매 = 오늘 누적 구매 − 직전 기록일 누적 구매 (하루 조회도 같은 방식)
+//     · 무신사는 누적 구매가 적으면(약 50개 미만) 0 으로 숨김 → '숨김'
+//     · 0 → 숫자로 바뀐 날은 공개된 것이지 판매가 아님 → '공개'
+//   50분 넘은 크롬 수집 값은 쓰지 않습니다 (다른 기록과 같은 규칙).
+// ─────────────────────────────────────────────────────────
+const SALES_SHEET = '누적_구매조회';
+const SALES_HEADER = ['날짜', '상품번호', '상품명', '누적 구매수', '누적 조회수', '하루 판매', '하루 조회', '마지막 확인'];
+
+function dailyDiff(cur, prev, hideZero) {
+  if (cur === null || prev === null) return '';
+  if (hideZero && cur === 0) return '숨김';
+  if (hideZero && prev === 0) return '공개';
+  return cur - prev;
+}
+
+async function writeSalesDaily(sheets, products, cache, stamp) {
+  const fresh = [];
+  for (const p of products) {
+    const c = cache.get(p.code);
+    const s = c && isFresh(c) && c.stock && typeof c.stock === 'object' ? c.stock.stat : null;
+    if (!s) continue;
+    const buy = numOrNull(s.purchaseTotal);
+    const view = numOrNull(s.pageViewTotal);
+    if (buy === null && view === null) continue;
+    fresh.push({ code: p.code, name: p.name, buy, view });
+  }
+  if (!fresh.length) {
+    console.log(`   -> '${SALES_SHEET}': 크롬 수집에 누적 구매·조회 값이 없어 건너뜀 (수집기 v1.1.0 설치 전이면 정상)`);
+    return;
+  }
+
+  await ensureSheets(sheets, [SALES_SHEET]);
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A1:H`, valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  const rows = res.data.values || [];
+  if (!rows.length) {
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A1`,
+      valueInputOption: 'RAW', requestBody: { values: [SALES_HEADER] },
+    });
+    rows.push(SALES_HEADER);
+  }
+
+  // 오늘 줄 위치 / 상품별 직전 기록일 값
+  const todayRow = new Map();
+  const prev = new Map();
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const date = String(r[0] || '').trim();
+    const code = String(r[1] || '').trim();
+    if (!date || !code) continue;
+    if (date === stamp.date) { todayRow.set(code, i + 1); continue; }
+    if (date > stamp.date) continue;
+    const old = prev.get(code);
+    if (!old || date >= old.date) prev.set(code, { date, buy: numOrNull(r[3]), view: numOrNull(r[4]) });
+  }
+
+  const updates = [];
+  const appends = [];
+  for (const f of fresh) {
+    const pv = prev.get(f.code);
+    const row = [
+      stamp.date, f.code, f.name || '', f.buy ?? '', f.view ?? '',
+      pv ? dailyDiff(f.buy, pv.buy, true) : '',
+      pv ? dailyDiff(f.view, pv.view, false) : '',
+      `${stamp.date} ${stamp.time}`,
+    ];
+    const at = todayRow.get(f.code);
+    if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:H${at}`, values: [row] });
+    else appends.push(row);
+  }
+  if (updates.length) {
+    await sheets.spreadsheets.values.batchUpdate({
+      spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'RAW', data: updates },
+    });
+  }
+  if (appends.length) {
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A:H`,
+      valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS', requestBody: { values: appends },
+    });
+  }
+  console.log(`   -> '${SALES_SHEET}' 탭: 오늘 줄 갱신 ${updates.length}개 · 새 줄 ${appends.length}개`);
 }
 
 // 실행 진입점은 파일 맨 아래의 통합 실행 관리자가 담당합니다.
