@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         무신사 보는사람수·품절 크롬 수집기 (코드그라피)
 // @namespace    codegraphy-musinsa-monitor
-// @version      1.1.0
-// @description  열어 둔 무신사 탭에서 30분마다 보는 사람 수·판매 상태·옵션 재고·누적 구매/조회 수를 확인해 구글 시트로 보냅니다.
+// @version      1.2.0
+// @description  열어 둔 무신사 탭에서 30분마다 보는 사람 수·판매 상태·옵션 재고·누적 구매/조회 수·가격/카테고리/리뷰/배송을 확인해 구글 시트로 보냅니다.
 // @match        https://www.musinsa.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -188,6 +188,16 @@
     const d = parse(dr.text)?.data;
     if (!d) return { gone: true };
     const detail = { goodsNm: d.goodsNm, goodsSaleType: d.goodsSaleType, isOutOfStock: !!d.isOutOfStock };
+    // [1.2.0] 같은 응답에 이미 들어 있는 값 — 추가 요청 없이 같이 보냄 (collect_viewers.js가 '누적_구매조회' 탭에 기록)
+    const gp = d.goodsPrice || {};
+    const cat = d.category || {};
+    const dd = d.domesticDelivery || {};
+    detail.price = { normal: gp.normalPrice ?? null, sale: gp.salePrice ?? null, discountRate: gp.discountRate ?? null, final: gp.finalPrice ?? null };
+    detail.category = { code: cat.categoryDepth2Code || cat.categoryDepth1Code || null, name: cat.categoryDepth2Name || cat.categoryDepth1Name || null };
+    detail.labels = (d.labels || []).map((x) => x && x.name).filter(Boolean);       // 무신사가 붙이는 딱지 (세일·단독 등)
+    detail.review = { count: d.goodsReview?.totalCount ?? null, score: d.goodsReview?.satisfactionScore ?? null };
+    detail.delivery = { type: dd.deliveryType || null, release: dd.willReleaseDate || null, arrival: dd.willArrivalDate || null };
+    detail.soonOutOfStock = !!d.isSoonOutOfStock;                                     // 품절임박 표시
     if (!full) return { detail };
 
     // ② 옵션 목록 (색상/사이즈 이름과 옵션 번호)
