@@ -999,7 +999,7 @@ async function getProduct(g){
 }
 function issue(st,w,sizeRemind){if(st.status==='STAND_BY_SALE'||st.status==='UNKNOWN')return null;if(st.status!=='SALE')return '🚫 '+(ko[st.status]||st.status);if(!sizeRemind)return null;const missing=Object.keys(st.sizes||{}).filter(k=>watched(w,k)&&!st.sizes[k]);return missing.length?'❌ '+missing.join(', ')+' 품절':null;}
 function diff(old,cur,w,restock){const out=[];if(old.status!==cur.status){if(cur.status==='SALE'){if(restock)out.push('✅ 판매 재개');}else out.push('🚫 '+(ko[cur.status]||cur.status));}if(cur.status==='GONE')return out;for(const [k,v] of Object.entries(cur.sizes||{})){if(!watched(w,k))continue;if(old.sizes?.[k]===true&&!v)out.push(`❌ ${k} 품절`);else if(old.sizes?.[k]===false&&v&&restock)out.push(`✅ ${k} 재입고`);}for(const [k,v] of Object.entries(old.sizes||{})){if(!(k in cur.sizes)&&v&&old.status!=='GONE'&&watched(w,k))out.push(`❌ ${k} 옵션 삭제`);}return out;}
-async function main(){if(!ID||!process.env.GOOGLE_SERVICE_ACCOUNT_JSON)throw Error('GOOGLE_SERVICE_ACCOUNT_JSON / VIEWER_SPREADSHEET_ID 필수');const credentials=JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);const auth=new google.auth.GoogleAuth({credentials,scopes:['https://www.googleapis.com/auth/spreadsheets']});const sheets=google.sheets({version:'v4',auth});const meta=await sheets.spreadsheets.get({spreadsheetId:ID});const byName=new Map((meta.data.sheets||[]).map(x=>[x.properties.title,x.properties.sheetId]));const needed=[NAMES.log,NAMES.state,NAMES.seasons,NAMES.owners,NAMES.registry,NAMES.pending,NAMES.history];const missing=needed.filter(n=>!byName.has(n));if(missing.length){const r=await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:missing.map(title=>({addSheet:{properties:{title}}}))}});for(const s of r.data.replies)byName.set(s.addSheet.properties.title,s.addSheet.properties.sheetId);}
+async function main(){if(!ID||!process.env.GOOGLE_SERVICE_ACCOUNT_JSON)throw Error('GOOGLE_SERVICE_ACCOUNT_JSON / VIEWER_SPREADSHEET_ID 필수');const credentials=JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);const auth=new google.auth.GoogleAuth({credentials,scopes:['https://www.googleapis.com/auth/spreadsheets']});const sheets=google.sheets({version:'v4',auth});const meta=await sheets.spreadsheets.get({spreadsheetId:ID});const byName=new Map((meta.data.sheets||[]).map(x=>[x.properties.title,x.properties.sheetId]));const needed=[NAMES.log,NAMES.state,NAMES.seasons,NAMES.registry,NAMES.pending,NAMES.history];const missing=needed.filter(n=>!byName.has(n));if(missing.length){const r=await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:missing.map(title=>({addSheet:{properties:{title}}}))}});for(const s of r.data.replies)byName.set(s.addSheet.properties.title,s.addSheet.properties.sheetId);}
 const read=async(range)=>((await sheets.spreadsheets.values.get({spreadsheetId:ID,range})).data.values||[]);
 const put=async(range,values)=>sheets.spreadsheets.values.update({spreadsheetId:ID,range,valueInputOption:'RAW',requestBody:{values}});
 const ensureHeader=async(name,header)=>{const rows=await read(`'${name}'!A1:${String.fromCharCode(64+header.length)}1`);if(!rows.length||!rows[0].some(x=>String(x).trim()))await put(`'${name}'!A1`,[header]);else if(header.some((h,i)=>rows[0][i]!==h))throw Error(`${name} 헤더가 예상 구조와 다릅니다. 기존 데이터를 보호하기 위해 중단합니다.`);};
@@ -1018,7 +1018,6 @@ if(oldRegistryHeader.some(x=>String(x||'').trim())){
 }
 await ensureHeader(NAMES.registry,REG_HEADER);
 await ensureHeader(NAMES.seasons,SEASON_HEADER);
-await ensureHeader(NAMES.owners,OWNER_HEADER);
 await ensureHeader(NAMES.pending,['시각','상품번호','메시지']);
 // 기존 상품등록 탭을 새 양식으로 덮어쓰지 않는다. 기존 데이터가 있으면 안전하게 중단한다.
 const regHeader=(await read(`'${NAMES.registry}'!A1:ZZ1`))[0]||[];
@@ -1030,7 +1029,7 @@ const registeredSeasonNames=[...new Set((await read(`'${NAMES.registry}'!A2:A`))
 const suggested=registeredSeasonNames;
 const newSeasons=suggested.filter(x=>!seasonMap.has(x)).map(x=>[x,'OFF','필요한 시즌만 ON으로 변경']);
 if(newSeasons.length){await put(`'${NAMES.seasons}'!A${seasonRows.length+2}`,newSeasons);for(const r of newSeasons)seasonMap.set(r[0],false);}
-const ownerRows=await read(`'${NAMES.owners}'!A2:C`);
+const ownerRows=[]; // [수정18] '담당자 관리' 탭 사용 중지 (2026-12-08) → 슬랙 @멘션 없음
 const memberId=/^[UW][A-Z0-9]{6,}$/;
 const activeOwners=ownerRows.filter(r=>r[0]&&!['OFF','FALSE','아니오','0'].includes(String(r[2]||'ON').trim().toUpperCase()));
 const ownerMentions=()=>activeOwners.map(r=>memberId.test(String(r[1]||''))?`<@${r[1]}>`:esc(r[0])).join(' ');
