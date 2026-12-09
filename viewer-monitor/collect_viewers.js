@@ -748,6 +748,7 @@ async function main() {
   const promoAtNow = currentTime().getTime();
   const competitors = await readCompetitors(sheets); // [수정25]
   await ensureSeasonDropdowns(sheets); // [수정31] 시즌 칸 드롭다운
+  await fillCompetitorInfo(sheets, browserCache); // [수정37] 브랜드·상품명 빈칸 자동 채움
 
   for (let i = 0; i < uniqueProducts.length; i++) {
     const { code, name, season } = uniqueProducts[i];
@@ -1027,10 +1028,19 @@ async function fetchCategoryRanks(codes) {
 //   기록할 때마다 그 시각에 걸린 행사명을 30분 기록·일별 기록의 '우리행사' 칸에 찍음.
 //   대상 상품코드가 비어 있으면 그 시즌 전체(시즌도 비면 전 상품). 날짜만 적은 종료일은 그날 끝까지.
 // ─────────────────────────────────────────────────────────
-const PROMO_SHEET = '우리행사';
+const PROMO_SHEET = '행사 체크'; // [수정37] 사용자 요청으로 '우리행사' → '행사 체크' (옛 탭은 이름만 바꿈)
+const OLD_PROMO_SHEET = '우리행사';
 const PROMO_HEADER = ['행사명', '시작일시', '종료일시', '시즌', '대상 상품코드', '내용', '메모'];
 async function readPromos(sheets) {
   try {
+    // [수정37] 옛 이름 '우리행사' 탭이 있으면 '행사 체크'로 이름만 변경 (내용 그대로)
+    const pm = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title))' });
+    const titles = (pm.data.sheets || []).map((x) => x.properties);
+    const oldTab = titles.find((x) => x.title === OLD_PROMO_SHEET);
+    if (oldTab && !titles.some((x) => x.title === PROMO_SHEET)) {
+      await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [{ updateSheetProperties: { properties: { sheetId: oldTab.sheetId, title: PROMO_SHEET }, fields: 'title' } }] } });
+      console.log(`   [안내] '${OLD_PROMO_SHEET}' 탭 이름을 '${PROMO_SHEET}'(으)로 변경`);
+    }
     await ensureSheets(sheets, [PROMO_SHEET]);
     const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${PROMO_SHEET}'!A1:G`, valueRenderOption: 'UNFORMATTED_VALUE' });
     const rows = res.data.values || [];
@@ -1067,6 +1077,25 @@ async function readPromos(sheets) {
     return [];
   }
 }
+// [수정37] '경쟁상품' 브랜드(C)·상품명(D)이 비어 있으면 크롬 수집 상세값으로 채움 (수집기 v1.3.0~ 브랜드)
+async function fillCompetitorInfo(sheets, cache) {
+  try {
+    const rows = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_SHEET}'!A2:D` })).data.values || [];
+    const data = [];
+    rows.forEach((r, i) => {
+      const code = String(r[0] || '').trim();
+      const c = cache.get(code);
+      const d = c && c.stock && c.stock.detail;
+      if (!/^\d{5,}$/.test(code) || !d) return;
+      if (!String(r[2] || '').trim() && d.brand && d.brand.name) data.push({ range: `'${COMP_SHEET}'!C${i + 2}`, values: [[d.brand.name]] });
+      if (!String(r[3] || '').trim() && d.goodsNm) data.push({ range: `'${COMP_SHEET}'!D${i + 2}`, values: [[d.goodsNm]] });
+    });
+    if (data.length) {
+      await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'RAW', data } });
+      console.log(`   [안내] '${COMP_SHEET}' 브랜드·상품명 빈칸 ${data.length}개 자동 채움`);
+    }
+  } catch (e) { console.warn(`[경고] 경쟁상품 브랜드·상품명 채우기 실패: ${e.message}`); }
+}
 // [수정31] '경쟁상품' B열·'우리행사' D열(시즌)에 '시즌설정' 탭 A열 목록 드롭다운 (새 시즌 추가하면 자동 반영)
 async function ensureSeasonDropdowns(sheets) {
   try {
@@ -1080,17 +1109,18 @@ async function ensureSeasonDropdowns(sheets) {
     // [수정32] 사람이 채우는 칸만 제목에 색칠: 주황=꼭 채움, 연노랑=필요할 때만. 제목 셀에 메모로 설명.
     const MUST = { red: 0.976, green: 0.796, blue: 0.612 }, OPT = { red: 1, green: 0.949, blue: 0.8 };
     const guide = {
-      [COMP_SHEET]: [['꼭', '경쟁 상품의 무신사 상품번호 (주소 끝 숫자)'], ['꼭', '이 상품을 볼 시즌 (드롭다운)'], ['선택', '비워도 됨'], ['선택', '비우면 무신사 상품명으로 기록'],
-        ['선택', '같이 비교할 우리 상품번호 (쉼표로 여러 개)'], ['선택', '이 날짜부터 수집. 비워 두면 코드를 넣은 날짜가 자동으로 들어감'], ['선택', '이 날짜까지 수집 (비우면 계속)'], ['선택', 'OFF면 수집 멈춤 (비우면 ON)'], ['선택', '보는 이유 (드롭다운)'], ['선택', '자유 메모']],
-      [PROMO_SHEET]: [['꼭', '행사 이름'], ['꼭', '시작 (예: 2026-12-10 10:00)'], ['선택', '끝 (날짜만 쓰면 그날 끝까지, 비우면 계속)'], ['선택', '시즌 (드롭다운, 대상 상품코드가 없을 때 이 시즌 전체)'],
-        ['선택', '대상 상품번호 (쉼표로 여러 개, 비우면 시즌 전체)'], ['선택', '행사 내용'], ['선택', "자유 메모. '자동: 무신사 딱지'로 시작하는 줄은 코드가 자동으로 쓰는 줄"]],
+      // [수정37] 색은 사람이 손으로 넣는 칸에만. '자동' 칸은 색 없음.
+      [COMP_SHEET]: [['꼭', '경쟁 상품의 무신사 상품번호 (주소 끝 숫자)'], ['꼭', '이 상품을 볼 시즌 (드롭다운)'], ['자동', '비워 두면 무신사 브랜드명이 자동으로 들어감'], ['자동', '비워 두면 무신사 상품명이 자동으로 들어감'],
+        ['선택', '같이 비교할 우리 상품번호 (쉼표로 여러 개)'], ['자동', '비워 두면 코드를 넣은 날짜가 자동으로 들어감 (미래 날짜를 적으면 그날부터 수집)'], ['선택', '이 날짜까지만 수집 (비우면 계속)'], ['선택', 'OFF면 수집 멈춤 (비우면 ON)'], ['선택', '보는 이유 (드롭다운)'], ['선택', '자유 메모']],
+      [PROMO_SHEET]: [['자동', '무신사 행사 딱지 이름'], ['자동', '딱지를 처음 확인한 회차'], ['자동', '딱지가 사라진 것을 확인한 회차 (진행 중이면 빈칸)'], ['자동', '시즌'],
+        ['자동', '상품번호'], ['자동', '상품명'], ['자동', '시작·종료 시각이 정해진 사유']],
     };
     for (const [t, cols] of Object.entries(guide)) {
       const sid = idOf(t);
       if (sid === undefined) continue;
       cols.forEach(([kind, note], c) => requests.push({ updateCells: {
         range: { sheetId: sid, startRowIndex: 0, endRowIndex: 1, startColumnIndex: c, endColumnIndex: c + 1 },
-        rows: [{ values: [{ note: `${kind === '꼭' ? '[꼭 채우기]' : '[필요할 때만]'} ${note}`, userEnteredFormat: { backgroundColor: kind === '꼭' ? MUST : OPT, textFormat: { bold: true } } }] }],
+        rows: [{ values: [{ note: `${kind === '꼭' ? '[꼭 채우기]' : kind === '자동' ? '[자동]' : '[필요할 때만]'} ${note}`, userEnteredFormat: { backgroundColor: kind === '꼭' ? MUST : kind === '자동' ? { red: 1, green: 1, blue: 1 } : OPT, textFormat: { bold: true } } }] }],
         fields: 'note,userEnteredFormat.backgroundColor,userEnteredFormat.textFormat.bold' } }));
     }
     if (requests.length) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests } });
@@ -1138,7 +1168,7 @@ async function collectReviewItems(sheets, details, cache, stamp) {
   after.slice(1).forEach((r, i) => {
     if (String(r[0] || '').trim() && !String(r[5] || '').trim()) {
       pendingRows.push(i + 2);
-      lines.push(`새 무신사 딱지 *'${r[0]}'* — '${r[3]}'(으)로 처리함 (색: ${r[2] || '없음'}). ${r[3] === '행사' ? "'우리행사' 칸·탭에 기록 중" : '행사 기록에서 뺌'}. 틀리면 알려 주세요.`);
+      lines.push(`새 무신사 딱지 *'${r[0]}'* — '${r[3]}'(으)로 처리함 (색: ${r[2] || '없음'}). ${r[3] === '행사' ? "'우리행사' 칸과 '행사 체크' 탭에 기록 중" : '행사 기록에서 뺌'}. 틀리면 알려 주세요.`);
     }
   });
   // ② 형식 이상
