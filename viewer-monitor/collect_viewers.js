@@ -107,6 +107,14 @@ const LIKE_LOG_HEADER = ['상품번호', '상품명', '날짜', '시간', '보�
 // 열 번호(1부터) → 열 글자 (27 → AA)
 function colLetter(n) { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
 const LIKE_LOG_LAST_COL = colLetter(LIKE_LOG_HEADER.length); // AE (31칸)
+// [수정28] 무신사 딱지 중 '행사' 표시(결산 빅세일 등)를 우리행사 칸에 같이 넣음.
+//   늘 붙어 있는 속성 딱지는 제외. 새 속성 딱지가 행사로 잘못 잡히면 아래 목록에 추가하면 됨.
+const NON_EVENT_LABELS = ['무신사단독', '단독', '아울렛', 'earth', '무신사에디션', '무신사 스탠다드', '부티크', '무료배송', '해외배송', '예약배송', '예약', '스페셜오더', '리퍼브', '중고'];
+function withMusinsaEvents(promoText, d) {
+  const ev = ((d && d.labels) || []).filter((n) => n && !NON_EVENT_LABELS.includes(String(n).trim()));
+  const all = [...String(promoText || '').split('·').map((x) => x.trim()).filter(Boolean), ...ev];
+  return [...new Set(all)].join('·');
+}
 // [수정26] 카테고리 단계·브랜드 4칸. 수집기 v1.3.0 전 데이터는 중분류만(기존 '카테고리' 값) 채움
 function catBrandCols(d) {
   const c = (d && d.category) || {};
@@ -862,7 +870,7 @@ async function main() {
       v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), v(cat), cat && logRanks.has(cat) ? (logRanks.get(cat).get(String(p.code)) ?? '') : '',
-      promoNames(promos, p.code, p.season, promoAtNow, isComp), // [수정24] 우리행사
+      withMusinsaEvents(promoNames(promos, p.code, p.season, promoAtNow, isComp), d), // [수정24] 우리행사 + [수정28] 무신사 행사 딱지
       ...catBrandCols(d)]; // [수정26] 대분류·중분류·소분류·브랜드
   };
   const toRow = (p) => [
@@ -1172,7 +1180,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
       v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), rankOf(f),
-      v(d.category?.code), promoOf(f.code), // [수정24]
+      v(d.category?.code), withMusinsaEvents(promoOf(f.code), d), // [수정24] + [수정28]
       kindOf(f.code), // [수정25]
       ...catBrandCols(d), // [수정26]
     ];
