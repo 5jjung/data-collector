@@ -1018,7 +1018,7 @@ async function main() {
   // [수정17] 누적 구매수·누적 조회수 하루 기록 (실패해도 아래 알림은 계속)
   const seasonOfAll = new Map([...all, ...extras].map((p) => [p.code, p.season]));
   const kindOfCode = (code) => (competitors.has(code) && !extCodes.has(code) ? KIND_COMP : KIND_OURS); // [수정25]
-  try { const daySales = await writeSalesDaily(sheets, all, browserCache, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === KIND_COMP), kindOfCode);
+  try { const daySales = await writeSalesDaily(sheets, [...all, ...extras], browserCache /* [수정43] 알림 OFF·타사 상품 좋아요도 */, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === KIND_COMP), kindOfCode);
     for (const [code, v] of daySales || []) if (alertInfo.has(code)) alertInfo.get(code).day = v; }
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
   // [수정29] 무신사 행사 딱지 시작·종료 시각 → '우리행사' 탭
