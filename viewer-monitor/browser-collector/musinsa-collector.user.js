@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         무신사 보는사람수·품절 크롬 수집기 (코드그라피)
 // @namespace    codegraphy-musinsa-monitor
-// @version      1.3.0
+// @version      1.3.1
 // @description  열어 둔 무신사 탭에서 30분마다 보는 사람 수·판매 상태·옵션 재고·누적 구매/조회 수·가격/카테고리/리뷰/배송을 확인해 구글 시트로 보냅니다.
 // @match        https://www.musinsa.com/*
 // @grant        GM_xmlhttpRequest
@@ -200,6 +200,8 @@
       d3Code: cat.categoryDepth3Code || null, d3Name: cat.categoryDepth3Name || null };
     detail.brand = { code: d.brandInfo?.brand || d.brand || null, name: d.brandInfo?.brandName || null }; // [1.3.0] 브랜드 (경쟁 상품 구분용)
     detail.labels = (d.labels || []).map((x) => x && x.name).filter(Boolean);       // 무신사가 붙이는 딱지 (세일·단독 등)
+    // [1.3.1] 딱지 색: 무신사는 행사 딱지(결산 빅세일 등)에만 배경색을 넣음 → collect_viewers.js가 행사만 골라냄
+    detail.labelInfo = (d.labels || []).filter((x) => x && x.name).map((x) => ({ code: x.code || null, name: x.name, bg: x.backgroundColor || '' }));
     detail.review = { count: d.goodsReview?.totalCount ?? null, score: d.goodsReview?.satisfactionScore ?? null };
     detail.delivery = { type: dd.deliveryType || null, release: dd.willReleaseDate || null, arrival: dd.willArrivalDate || null };
     detail.soonOutOfStock = !!d.isSoonOutOfStock;                                     // 품절임박 표시
