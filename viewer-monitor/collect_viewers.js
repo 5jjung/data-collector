@@ -1040,7 +1040,7 @@ async function readPromos(sheets) {
     for (const r of rows.slice(1)) {
       const name = String(r[0] || '').trim();
       if (!name) continue;
-      if (String(r[6] || '').trim() === AUTO_EVENT_MARK) continue; // [수정29] 자동 기록 줄은 딱지에서 바로 반영하므로 건너뜀
+      if (String(r[6] || '').trim().startsWith(AUTO_EVENT_MARK)) continue; // [수정29] 자동 기록 줄은 딱지에서 바로 반영하므로 건너뜀
       const codes = String(r[4] ?? '').split(/[\s,]+/).map((x) => x.trim()).filter((x) => /^\d{5,}$/.test(x));
       promos.push({ name, start: toMs(r[1], false), end: toMs(r[2], true), season: String(r[3] || '').trim().toUpperCase(), codes: codes.length ? new Set(codes) : null });
     }
@@ -1054,7 +1054,10 @@ async function readPromos(sheets) {
 // [수정29] 무신사 행사 딱지(결산 빅세일 등)가 붙은 시각·사라진 시각을 '우리행사' 탭에 자동 기록.
 //   상품·행사마다 한 줄. 붙어 있는 동안은 종료일시 빈칸, 딱지가 사라진 회차에 종료일시를 채움.
 //   이번 회차에 크롬 수집 값이 없는 상품은 종료로 보지 않음(수집 누락으로 잘못 닫히지 않게).
-const AUTO_EVENT_MARK = '자동: 무신사 딱지';
+const AUTO_EVENT_MARK = '자동: 무신사 딱지'; // 메모(G열)가 이 글자로 시작하면 자동 줄
+// [수정30] 메모에 시작·종료 시각이 정해진 사유를 같이 적음
+const AUTO_EVENT_MEMO_START = `${AUTO_EVENT_MARK} — 시작: 30분 기록에서 딱지를 처음 확인한 회차 (그 전부터 진행 중이었을 수 있음)`;
+const AUTO_EVENT_MEMO_END = ' / 종료: 딱지가 사라진 것을 처음 확인한 회차 (실제 종료는 직전 회차~이 시각 사이)';
 async function syncMusinsaEvents(sheets, items, stamp) {
   if (!items.length) return;
   const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${PROMO_SHEET}'!A2:G`, valueRenderOption: 'FORMATTED_VALUE' });
@@ -1068,21 +1071,22 @@ async function syncMusinsaEvents(sheets, items, stamp) {
   const open = new Set();
   const updates = [];
   rows.forEach((r, i) => {
-    if (String(r[6] || '').trim() !== AUTO_EVENT_MARK || String(r[2] || '').trim()) return;
+    if (!String(r[6] || '').trim().startsWith(AUTO_EVENT_MARK) || String(r[2] || '').trim()) return;
     const key = `${String(r[0] || '').trim()}|${String(r[4] || '').trim()}`;
     open.add(key);
     if (!current.has(key) && seen.has(String(r[4] || '').trim())) {
       updates.push({ range: `'${PROMO_SHEET}'!C${i + 2}`, values: [[now]] });
+      updates.push({ range: `'${PROMO_SHEET}'!G${i + 2}`, values: [[String(r[6] || '').trim() + AUTO_EVENT_MEMO_END]] });
     }
   });
   const appends = [];
   for (const [key, it] of current) {
     if (open.has(key)) continue;
-    appends.push([key.split('|')[0], now, '', it.season || '', String(it.code), it.name || '', AUTO_EVENT_MARK]);
+    appends.push([key.split('|')[0], now, '', it.season || '', String(it.code), it.name || '', AUTO_EVENT_MEMO_START]);
   }
   if (updates.length) await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'RAW', data: updates } });
   if (appends.length) await sheets.spreadsheets.values.append({ spreadsheetId: SPREADSHEET_ID, range: `'${PROMO_SHEET}'!A:G`, valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS', requestBody: { values: appends } });
-  console.log(`   -> '${PROMO_SHEET}' 무신사 행사 딱지: 새로 붙음 ${appends.length}줄 · 사라짐 ${updates.length}줄`);
+  console.log(`   -> '${PROMO_SHEET}' 무신사 행사 딱지: 새로 붙음 ${appends.length}줄 · 사라짐 ${updates.length / 2}줄`);
 }
 function promoNames(promos, code, season, atMs, isComp = false) {
   // 경쟁 상품은 대상 상품코드에 직접 적힌 행사만 (시즌 전체 행사는 우리 상품에만)
