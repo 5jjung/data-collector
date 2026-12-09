@@ -997,8 +997,26 @@ const SALES_HEADER = [
   '카테고리 코드', '우리행사', // [수정23]
   '구분', // [수정25] 우리/경쟁
   '대분류', '중분류', '소분류', '브랜드', // [수정26]
+  // [수정39] 민혁님 일별요약 항목: 그날 30분 회차를 모아 계산 (같은 크롬 수집 회차는 한 번만 셈)
+  '보는 사람 최대', '하루 끝 좋아요', '품절·판매중지 칸 수', '잰 칸 수', '마지막 크롬 수집',
 ];
-const SALES_LAST_COL = colLetter(SALES_HEADER.length); // AB (28칸)
+const SALES_LAST_COL = colLetter(SALES_HEADER.length); // AG (33칸)
+const SALES_IX = Object.fromEntries(SALES_HEADER.map((h, i) => [h, i]));
+
+// [수정39] 오늘 줄에 이미 적힌 값과 이번 회차를 합쳐 하루 요약 칸 계산.
+//   같은 크롬 수집 회차(수동 실행 등)는 칸 수를 두 번 세지 않음.
+function dailyAgg(old, f) {
+  const g = (h) => (old ? old[SALES_IX[h]] : '');
+  const n = (x) => (x === '' || x === null || x === undefined || !Number.isFinite(Number(x)) ? null : Number(x));
+  const oldMax = n(g('보는 사람 최대'));
+  const max = f.viewers === null ? oldMax : (oldMax === null ? f.viewers : Math.max(oldMax, f.viewers));
+  const like = f.like !== null ? f.like : n(g('하루 끝 좋아요'));
+  let sold = n(g('품절·판매중지 칸 수')) || 0;
+  let seen = n(g('잰 칸 수')) || 0;
+  const lastT = String(g('마지막 크롬 수집') || '');
+  if (f.t && f.t !== lastT) { seen++; if (f.soldOut) sold++; }
+  return [max ?? '', like ?? '', sold, seen, f.t || lastT];
+}
 
 function dailyDiff(cur, prev, hideZero) {
   if (cur === null || prev === null) return '';
@@ -1328,6 +1346,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
   // [수정22] 보는 사람 목록(products)에 없는 상품(알림 OFF·품절 감시만 하는 상품 등)도
   //   크롬 수집 값이 있으면 모두 기록. 이름은 products → 상세 이름 순.
   const nameOf = new Map(products.map((p) => [p.code, p.name]));
+  const prodOf = new Map(products.map((p) => [p.code, p])); // [수정39] 보는 사람·좋아요
   for (const code of new Set([...products.map((p) => p.code), ...cache.keys()])) {
     const p = { code, name: nameOf.get(code) || '' };
     const c = cache.get(code);
@@ -1338,7 +1357,12 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
     const buy = numOrNull(s.purchaseTotal);
     const view = numOrNull(s.pageViewTotal);
     if (buy === null && view === null && !d.price) continue;
-    fresh.push({ code: p.code, name: p.name || d.goodsNm || '', buy, view, d });
+    const pr = prodOf.get(code) || {};
+    const viewers = numOrNull(pr.viewers ?? c.viewers);
+    const like = numOrNull(pr.like);
+    const soldOut = !!(d.goodsSaleType && d.goodsSaleType !== 'SALE' && d.goodsSaleType !== 'STAND_BY_SALE') ||
+      (d.goodsSaleType === 'SALE' && !!d.isOutOfStock);
+    fresh.push({ code: p.code, name: p.name || d.goodsNm || '', buy, view, d, viewers, like, soldOut, t: String(c.t || '') });
   }
   if (!fresh.length) {
     console.log(`   -> '${SALES_SHEET}': 크롬 수집에 누적 구매·조회 값이 없어 건너뜀 (수집기 v1.1.0 설치 전이면 정상)`);
@@ -1372,13 +1396,14 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
 
   // 오늘 줄 위치 / 상품별 직전 기록일 값
   const todayRow = new Map();
+  const todayData = new Map(); // [수정39]
   const prev = new Map();
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
     const date = String(r[0] || '').trim();
     const code = String(r[1] || '').trim();
     if (!date || !code) continue;
-    if (date === stamp.date) { todayRow.set(code, i + 1); continue; }
+    if (date === stamp.date) { todayRow.set(code, i + 1); todayData.set(code, r); continue; }
     if (date > stamp.date) continue;
     const old = prev.get(code);
     if (!old || date >= old.date) prev.set(code, { date, buy: numOrNull(r[3]), view: numOrNull(r[4]) });
@@ -1404,6 +1429,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
       v(d.category?.code), withMusinsaEvents(promoOf(f.code), d), // [수정24] + [수정28]
       kindOf(f.code), // [수정25]
       ...catBrandCols(d), // [수정26]
+      ...dailyAgg(todayData.get(f.code), f), // [수정39]
     ];
     const at = todayRow.get(f.code);
     if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:${SALES_LAST_COL}${at}`, values: [row] });
