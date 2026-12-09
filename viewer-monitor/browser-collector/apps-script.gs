@@ -41,7 +41,7 @@ function setupKey() {
 // ─────────────────────────────────────────────────────────
 // doGet: 확인할 상품번호 목록 알려 주기
 //   viewerCodes : 보는 사람 수를 볼 상품 (좋아요_현황 탭 = 브랜드 목록에 있던 상품)
-//   stockCodes  : 품절(옵션·재고)까지 볼 상품 (상품등록 D열 ON + 시즌설정 ON)
+//   stockCodes  : 품절(옵션·재고)까지 볼 상품 (상품등록 중 시즌설정 ON인 시즌 상품 전부)
 //   detailCodes : 판매 상태만 볼 상품 (품절_추적 탭 = 목록에서 사라진 상품)
 // ─────────────────────────────────────────────────────────
 function doGet(e) {
@@ -116,7 +116,7 @@ function readCodes_(ss, tabName, a1) {
   return Array.from(new Set(out));
 }
 
-// 품절 감시 대상: 상품등록 D열 ON + 그 상품의 시즌이 시즌설정에서 ON
+// 품절 감시 대상: 상품등록에서 시즌설정 ON인 시즌의 상품 전부 (D열은 슬랙 알림 ON/OFF만 뜻함, 2026-12-09)
 //   (collect_viewers.js 품절 모니터와 같은 규칙)
 function readStockCodes_(ss) {
   const truth = (v) => v === true || /^(예|y|yes|o|true|on|1)$/i.test(String(v || '').trim());
@@ -132,7 +132,7 @@ function readStockCodes_(ss) {
   regSheet.getRange('A2:D').getValues().forEach((r) => {
     const season = String(r[0] || '').trim().toUpperCase();
     const code = String(r[1] || '').trim();
-    if (/^\d{5,}$/.test(code) && truth(r[3]) && seasonOn[season] === true) out.push(code);
+    if (/^\d{5,}$/.test(code) && seasonOn[season] === true) out.push(code); // [2026-12-09] D열은 알림만 → 시즌 ON이면 모두 수집
   });
   return Array.from(new Set(out));
 }
