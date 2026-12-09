@@ -103,10 +103,32 @@ const LIKE_LOG_HEADER = ['상품번호', '상품명', '날짜', '시간', '보�
   '구분', '판매 상태', '누적 구매수', '누적 조회수', '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점',
   '배송', '출고 예정', '도착 예정', '품절임박', '카테고리', '카테고리 코드', '카테고리 순위', '우리행사',
   // [수정26] 2026-12-09: 무신사 화면의 카테고리 단계(대 > 중 > 소)와 브랜드 (AB~AE열, 수집기 v1.3.0부터)
-  '대분류', '중분류', '소분류', '브랜드'];
+  '대분류', '중분류', '소분류', '브랜드',
+  // [수정40] 직전 회차 대비 누적 구매수 증가 = 그 30분 동안 팔린 수 (AF열)
+  '구매 증가(직전 대비)'];
 // 열 번호(1부터) → 열 글자 (27 → AA)
 function colLetter(n) { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
-const LIKE_LOG_LAST_COL = colLetter(LIKE_LOG_HEADER.length); // AE (31칸)
+const LIKE_LOG_LAST_COL = colLetter(LIKE_LOG_HEADER.length); // AF (32칸)
+
+// [수정40] 30분기록 탭들에서 상품별 마지막 누적 구매수 (A=상품번호, K=누적 구매수). 빈칸은 건너뜀.
+async function lastPurchases(sheets, tabs) {
+  const out = new Map();
+  for (const tab of tabs) {
+    try {
+      const r = await sheets.spreadsheets.values.batchGet({
+        spreadsheetId: SPREADSHEET_ID, ranges: [`'${tab}'!A2:A`, `'${tab}'!K2:K`], valueRenderOption: 'UNFORMATTED_VALUE',
+      });
+      const a = r.data.valueRanges?.[0]?.values || [], k = r.data.valueRanges?.[1]?.values || [];
+      for (let i = 0; i < a.length; i++) {
+        const code = String(a[i]?.[0] ?? '').trim();
+        const v = k[i]?.[0];
+        if (!code || v === undefined || v === '' || !Number.isFinite(Number(v))) continue;
+        out.set(code, Number(v));
+      }
+    } catch (e) { console.warn(`[경고] '${tab}' 직전 구매수 읽기 실패: ${e.message}`); }
+  }
+  return out;
+}
 // [수정28] 무신사 딱지 중 '행사' 표시(결산 빅세일 등)를 우리행사 칸에 같이 넣음.
 //   늘 붙어 있는 속성 딱지는 제외. 새 속성 딱지가 행사로 잘못 잡히면 아래 목록에 추가하면 됨.
 const NON_EVENT_LABELS = ['무신사단독', '단독', '아울렛', 'earth', '무신사에디션', '무신사 스탠다드', '부티크', '무료배송', '해외배송', '예약배송', '예약', '스페셜오더', '리퍼브', '중고', 'K-커넥트'];
@@ -893,10 +915,11 @@ async function main() {
   const rankCats = [...new Set([...all, ...extras].map((p) => detailOf(p.code)?.detail?.category?.code).filter(Boolean))];
   let logRanks = new Map();
   try { logRanks = rankCats.length ? await fetchCategoryRanks(rankCats) : new Map(); } catch (e) { console.warn(`[경고] 카테고리 순위 실패: ${e.message}`); }
+  const prevBuy = await lastPurchases(sheets, VIEWER_SEASONS.map(({ season }) => seasonLogSheet(season))); // [수정40]
   const ext = (p) => {
     const st = detailOf(p.code);
     const kind = p.kind || KIND_OURS, isComp = kind === KIND_COMP;
-    if (!st) return [kind, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', promoNames(promos, p.code, p.season, promoAtNow, isComp), '', '', '', ''];
+    if (!st) return [kind, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', promoNames(promos, p.code, p.season, promoAtNow, isComp), '', '', '', '', ''];
     const d = st.detail, s = st.stat || {}, v = (x) => (x === null || x === undefined ? '' : x);
     const cat = d.category?.code;
     return [kind, v(d.goodsSaleType), v(s.purchaseTotal), v(s.pageViewTotal),
@@ -906,7 +929,8 @@ async function main() {
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), v(cat), cat && logRanks.has(cat) ? (logRanks.get(cat).get(String(p.code)) ?? '') : '',
       withMusinsaEvents(promoNames(promos, p.code, p.season, promoAtNow, isComp), d), // [수정24] 우리행사 + [수정28] 무신사 행사 딱지
-      ...catBrandCols(d)]; // [수정26] 대분류·중분류·소분류·브랜드
+      ...catBrandCols(d), // [수정26] 대분류·중분류·소분류·브랜드
+      prevBuy.has(String(p.code)) ? dailyDiff(numOrNull(s.purchaseTotal), prevBuy.get(String(p.code)), true) : '']; // [수정40]
   };
   const toRow = (p) => [
     p.code, p.name, p.date, p.time, p.viewers,
