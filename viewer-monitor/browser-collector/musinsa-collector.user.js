@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         무신사 보는사람수·품절 크롬 수집기 (코드그라피)
 // @namespace    codegraphy-musinsa-monitor
-// @version      1.2.0
+// @version      1.3.0
 // @description  열어 둔 무신사 탭에서 30분마다 보는 사람 수·판매 상태·옵션 재고·누적 구매/조회 수·가격/카테고리/리뷰/배송을 확인해 구글 시트로 보냅니다.
 // @match        https://www.musinsa.com/*
 // @grant        GM_xmlhttpRequest
@@ -193,7 +193,12 @@
     const cat = d.category || {};
     const dd = d.domesticDelivery || {};
     detail.price = { normal: gp.normalPrice ?? null, sale: gp.salePrice ?? null, discountRate: gp.discountRate ?? null, final: gp.finalPrice ?? null };
-    detail.category = { code: cat.categoryDepth2Code || cat.categoryDepth1Code || null, name: cat.categoryDepth2Name || cat.categoryDepth1Name || null };
+    detail.category = { code: cat.categoryDepth2Code || cat.categoryDepth1Code || null, name: cat.categoryDepth2Name || cat.categoryDepth1Name || null,
+      // [1.3.0] 무신사 화면의 카테고리 단계 (대 > 중 > 소) — 없는 단계는 null
+      d1Code: cat.categoryDepth1Code || null, d1Name: cat.categoryDepth1Name || null,
+      d2Code: cat.categoryDepth2Code || null, d2Name: cat.categoryDepth2Name || null,
+      d3Code: cat.categoryDepth3Code || null, d3Name: cat.categoryDepth3Name || null };
+    detail.brand = { code: d.brandInfo?.brand || d.brand || null, name: d.brandInfo?.brandName || null }; // [1.3.0] 브랜드 (경쟁 상품 구분용)
     detail.labels = (d.labels || []).map((x) => x && x.name).filter(Boolean);       // 무신사가 붙이는 딱지 (세일·단독 등)
     detail.review = { count: d.goodsReview?.totalCount ?? null, score: d.goodsReview?.satisfactionScore ?? null };
     detail.delivery = { type: dd.deliveryType || null, release: dd.willReleaseDate || null, arrival: dd.willArrivalDate || null };
