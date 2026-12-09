@@ -1160,6 +1160,8 @@ async function main() {
     for (const [code, v] of daySales || []) if (alertInfo.has(code)) alertInfo.get(code).day = v;
     await mirrorSalesToRaw(sheets, VIEWER_SEASONS[0].season, daySales.rows, stamp.date); } // [수정44]
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
+  await writeCompareTab(sheets, competitors, [...all, ...extras], alertInfo, detailOf, stamp); // [수정45]
+  await updateTabGuide(sheets); // [수정46]
   // [수정29] 무신사 행사 딱지 시작·종료 시각 → '우리행사' 탭
   try {
     const evItems = [...all, ...extras].map((p) => ({ p, st: detailOf(p.code) })).filter((x) => x.st)
@@ -1561,13 +1563,82 @@ async function readCompetitors(sheets) {
       if (r[7] === false || /^(false|off|n|no|아니오|x)$/i.test(String(r[7] ?? '').trim())) continue;
       const st = day(r[5], false), en = day(r[6], true);
       if ((st !== null && nowMs < st) || (en !== null && nowMs > en)) continue;
-      out.set(code, { season: String(r[1] || '').trim().toUpperCase(), brand: String(r[2] || '').trim(), name: String(r[3] || '').trim() });
+      out.set(code, { season: String(r[1] || '').trim().toUpperCase(), brand: String(r[2] || '').trim(), name: String(r[3] || '').trim(),
+        compare: String(r[4] ?? '').split(/[^0-9]+/).filter((x) => x.length >= 5), reason: String(r[8] ?? '').trim() }); // [수정45]
     }
     console.log(`[진단] 경쟁상품 수집 대상 ${out.size}개`);
   } catch (e) {
     console.warn(`[경고] '${COMP_SHEET}' 읽기 실패: ${e.message}`);
   }
   return out;
+}
+
+// [수정46] '탭_안내' 탭을 코드가 매 회차 최신 내용으로 다시 씀 (새 탭·칸이 생겨도 따로 실행할 것 없음)
+const TAB_GUIDE_SHEET = '탭_안내';
+function tabGuideRows() {
+  const raw = `수집원본_${VIEWER_SEASONS[0].season}`;
+  return [
+    ['탭 이름', '누가 쓰나', '설명', '보이기'],
+    ['상품등록', '사람이 입력', '감시할 우리 상품 목록. 시즌 ON이면 모두 수집·기록. D열은 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열부터 알림 볼 사이즈 체크.', '보임'],
+    ['시즌설정', '사람이 입력', '시즌별 ON/OFF. ON인 시즌 상품만 수집해요. A열 시즌 이름은 경쟁상품·행사 체크의 시즌 선택 목록으로도 쓰여요.', '보임'],
+    ['경쟁상품', '사람이 입력', '타사 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣으면 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.', '보임'],
+    ['경쟁_비교', '자동 기록', '타사 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.', '보임'],
+    ['26FW', '자동 기록', '시즌 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수 현황. 평일 9~18시 30분마다 갱신.', '보임'],
+    ['26FW_30분기록', '자동 기록', `30분마다 상품별 한 줄: 보는 사람 · 좋아요 · 구분(코드그라피/타사브랜드) · 판매 상태 · 누적 구매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리/순위 · 행사 · 대/중/소분류 · 브랜드 · 구매 증가(직전 대비). 전체 기록은 '${raw}' 파일에도 같이 쌓여요.`, '보임'],
+    ['일별_판매조회', '자동 기록', '상품·날짜별 한 줄: 누적 구매/조회 · 하루 판매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리 순위 · 행사 · 구분 · 분류 · 브랜드 · 보는 사람 최대 · 하루 끝 좋아요 · 품절 칸 수/잰 칸 수. 같은 날은 30분마다 덮어씀. 0=숨김, 처음 보이는 날=공개.', '보임'],
+    ['행사 체크', '자동 기록', '무신사 행사 딱지(결산 빅세일 등)가 상품에 붙은 시각과 사라진 시각. 메모에 사유. 사람이 고칠 칸 없음.', '보임'],
+    ['품절_알림기록', '자동 기록', '품절 · 재입고 · 판매 재개 · 삭제 같은 변동이 생겼을 때만 한 줄씩 추가되는 기록.', '보임'],
+    ['통합이력', '자동 기록', '시즌 구분이 붙은 변동 이력 (시각 · 시즌 · 종류 · 상품 · 내용).', '보임'],
+    ['브라우저_수집', '코드 전용', '중앙 노트북 크롬 수집기가 30분마다 통째로 덮어쓰는 원본 데이터.', '숨김 (코드 전용)'],
+    ['좋아요_현황', '코드 전용', '상품별 직전 좋아요 값. 이름을 바꾸면 크롬 수집이 멈춰요.', '숨김 (코드 전용)'],
+    ['딱지_목록', '코드 전용', '지금까지 본 무신사 딱지와 행사 판정. 새 딱지는 슬랙 알림에 확인 요청으로 한 번 붙어요.', '숨김 (코드 전용)'],
+    ['품절_추적', '코드 전용', '브랜드 목록에서 사라진 상품. 비어 있으면 정상.', '숨김 (코드 전용)'],
+    ['품절_상태저장', '코드 전용', '상품별 직전 품절 상태 (다음 확인 때 비교용).', '숨김 (코드 전용)'],
+    ['품절_대기알림', '코드 전용', '알림 시간 밖에 생긴 품절 변동을 잠깐 모아 두는 곳.', '숨김 (코드 전용)'],
+    ['', '', '', ''],
+    ['※', '', `탭 맨 위에 줄을 넣지 마세요 (코드가 1행을 제목줄로 읽어요). 전체 기록 원본: 무신사 > 수집원본 폴더의 '${raw}' (시즌마다 자동 생성). 이 안내는 코드가 30분마다 새로 써요.`, ''],
+  ];
+}
+async function updateTabGuide(sheets) {
+  try {
+    await ensureSheets(sheets, [TAB_GUIDE_SHEET]);
+    await safeOverwrite(sheets, TAB_GUIDE_SHEET, 'D', tabGuideRows());
+  } catch (e) { console.warn(`[경고] '${TAB_GUIDE_SHEET}' 갱신 실패: ${e.message}`); }
+}
+
+// [수정45] '경쟁_비교' 보기 탭: 경쟁상품 탭의 타사 상품과 '비교할 우리 상품코드'를 묶어 나란히 보여줌.
+//   매 회차 통째로 다시 씀 (사람이 입력하는 탭 아님). 묶음 사이 빈 줄.
+const COMPARE_SHEET = '경쟁_비교';
+const COMPARE_HEADER = ['묶음', '구분', '브랜드', '상품코드', '상품명', '보는 사람', '좋아요', '30분 판매', '오늘 판매', '누적 구매수',
+  '최종가', '할인율', '행사', '카테고리', '카테고리 순위', '리뷰수', '평점', '보는 이유', '갱신'];
+async function writeCompareTab(sheets, competitors, items, info, detailOf, stamp) {
+  try {
+    if (!competitors.size) return;
+    const itemOf = new Map(items.map((p) => [String(p.code), p]));
+    const v = (x) => (x === null || x === undefined ? '' : x);
+    const rowFor = (group, code, kind, reason) => {
+      const p = itemOf.get(code) || {}, x = info.get(code) || {}, st = detailOf(code), d = st?.detail || {}, s = st?.stat || {};
+      return [group, kind, d.brand?.name || p.brand || '', code, p.name || d.goodsNm || '', v(p.viewers), v(p.like),
+        v(x.buy30), v(x.day), v(s.purchaseTotal), v(x.final), v(x.rate), v(x.events), v(x.catName), v(x.rank),
+        v(d.review?.count), v(d.review?.score), reason, `${stamp.date} ${stamp.time}`];
+    };
+    const values = [COMPARE_HEADER];
+    let g = 0;
+    for (const [code, c] of competitors) {
+      g++;
+      if (values.length > 1) values.push(COMPARE_HEADER.map(() => ''));
+      for (const ours of c.compare || []) values.push(rowFor(g, ours, KIND_OURS, ''));
+      const r = rowFor(g, code, KIND_COMP, c.reason || '');
+      if (!r[2]) r[2] = c.brand || '';
+      if (!r[4]) r[4] = c.name || '';
+      values.push(r);
+    }
+    await ensureSheets(sheets, [COMPARE_SHEET]);
+    await safeOverwrite(sheets, COMPARE_SHEET, colLetter(COMPARE_HEADER.length), values);
+    console.log(`   -> '${COMPARE_SHEET}' 탭: 타사 ${competitors.size}개 묶음 갱신`);
+  } catch (e) {
+    console.warn(`[경고] '${COMPARE_SHEET}' 쓰기 실패: ${e.message}`);
+  }
 }
 
 async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '', kindOf = () => KIND_OURS) {
