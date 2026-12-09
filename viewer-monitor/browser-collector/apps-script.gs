@@ -47,10 +47,13 @@ function setupKey() {
 function doGet(e) {
   if (!checkKey_(e && e.parameter && e.parameter.key)) return json_({ ok: false, error: '비밀 키가 맞지 않아요' });
   const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const stock = readStockCodes_(ss);
+  const comp = readCompetitorCodes_(ss);
   return json_({
     ok: true,
-    viewerCodes: readCodes_(ss, '좋아요_현황', 'A2:A'),
-    stockCodes: readStockCodes_(ss),
+    // [2026-12-09] 보는 사람 수: 브랜드 목록 + 상품등록(시즌 ON) + 경쟁상품 / 상세·재고: 상품등록(시즌 ON) + 경쟁상품
+    viewerCodes: uniq_([].concat(readCodes_(ss, '좋아요_현황', 'A2:A'), stock, comp)),
+    stockCodes: uniq_([].concat(stock, comp)),
     detailCodes: readCodes_(ss, '품절_추적', 'A2:A'),
   });
 }
@@ -135,6 +138,29 @@ function readStockCodes_(ss) {
     if (/^\d{5,}$/.test(code) && seasonOn[season] === true) out.push(code); // [2026-12-09] D열은 알림만 → 시즌 ON이면 모두 수집
   });
   return Array.from(new Set(out));
+}
+
+// 경쟁상품 탭: A 상품코드, F 시작일, G 종료일, H 수집(OFF면 제외, 비우거나 ON이면 포함) (2026-12-09)
+function readCompetitorCodes_(ss) {
+  const sh = ss.getSheetByName('경쟁상품');
+  if (!sh || sh.getLastRow() < 2) return [];
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const asDate = (v) => (v instanceof Date ? v : (String(v || '').trim() ? new Date(String(v).trim().replace(/[./]/g, '-')) : null));
+  const out = [];
+  sh.getRange(2, 1, sh.getLastRow() - 1, 8).getValues().forEach((r) => {
+    const code = String(r[0]).trim();
+    if (!/^\d{5,}$/.test(code)) return;
+    if (r[7] === false || /^(false|off|n|no|아니오|x)$/i.test(String(r[7]).trim())) return;
+    const st = asDate(r[5]), en = asDate(r[6]);
+    if (st && !isNaN(st) && st > new Date()) return;
+    if (en && !isNaN(en) && en < today) return;
+    out.push(code);
+  });
+  return out;
+}
+
+function uniq_(arr) {
+  return Array.from(new Set(arr));
 }
 
 // JSON으로 답하기
