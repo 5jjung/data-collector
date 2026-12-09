@@ -110,8 +110,11 @@ const LIKE_LOG_LAST_COL = colLetter(LIKE_LOG_HEADER.length); // AE (31칸)
 // [수정28] 무신사 딱지 중 '행사' 표시(결산 빅세일 등)를 우리행사 칸에 같이 넣음.
 //   늘 붙어 있는 속성 딱지는 제외. 새 속성 딱지가 행사로 잘못 잡히면 아래 목록에 추가하면 됨.
 const NON_EVENT_LABELS = ['무신사단독', '단독', '아울렛', 'earth', '무신사에디션', '무신사 스탠다드', '부티크', '무료배송', '해외배송', '예약배송', '예약', '스페셜오더', '리퍼브', '중고'];
+function musinsaEventLabels(labels) {
+  return [...new Set((labels || []).map((n) => String(n || '').trim()).filter((n) => n && !NON_EVENT_LABELS.includes(n)))];
+}
 function withMusinsaEvents(promoText, d) {
-  const ev = ((d && d.labels) || []).filter((n) => n && !NON_EVENT_LABELS.includes(String(n).trim()));
+  const ev = musinsaEventLabels(d && d.labels);
   const all = [...String(promoText || '').split('·').map((x) => x.trim()).filter(Boolean), ...ev];
   return [...new Set(all)].join('·');
 }
@@ -906,6 +909,12 @@ async function main() {
   const kindOfCode = (code) => (competitors.has(code) && !extCodes.has(code) ? '경쟁' : '우리'); // [수정25]
   try { await writeSalesDaily(sheets, all, browserCache, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === '경쟁'), kindOfCode); }
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
+  // [수정29] 무신사 행사 딱지 시작·종료 시각 → '우리행사' 탭
+  try {
+    const evItems = [...all, ...extras].map((p) => ({ p, st: detailOf(p.code) })).filter((x) => x.st)
+      .map(({ p, st }) => ({ code: p.code, name: p.name || st.detail.goodsNm || '', season: p.season || '', labels: st.detail.labels || [] }));
+    await syncMusinsaEvents(sheets, evItems, stamp);
+  } catch (e) { console.warn(`[경고] 무신사 행사 기간 기록 실패: ${e.message}`); }
 
   // 보는인원은 기준 미달이지만 좋아요가 확 붙은 상품
   const spikes = all.filter(
@@ -1031,6 +1040,7 @@ async function readPromos(sheets) {
     for (const r of rows.slice(1)) {
       const name = String(r[0] || '').trim();
       if (!name) continue;
+      if (String(r[6] || '').trim() === AUTO_EVENT_MARK) continue; // [수정29] 자동 기록 줄은 딱지에서 바로 반영하므로 건너뜀
       const codes = String(r[4] ?? '').split(/[\s,]+/).map((x) => x.trim()).filter((x) => /^\d{5,}$/.test(x));
       promos.push({ name, start: toMs(r[1], false), end: toMs(r[2], true), season: String(r[3] || '').trim().toUpperCase(), codes: codes.length ? new Set(codes) : null });
     }
@@ -1040,6 +1050,39 @@ async function readPromos(sheets) {
     console.warn(`[경고] '${PROMO_SHEET}' 읽기 실패 (우리행사 칸은 빈칸): ${e.message}`);
     return [];
   }
+}
+// [수정29] 무신사 행사 딱지(결산 빅세일 등)가 붙은 시각·사라진 시각을 '우리행사' 탭에 자동 기록.
+//   상품·행사마다 한 줄. 붙어 있는 동안은 종료일시 빈칸, 딱지가 사라진 회차에 종료일시를 채움.
+//   이번 회차에 크롬 수집 값이 없는 상품은 종료로 보지 않음(수집 누락으로 잘못 닫히지 않게).
+const AUTO_EVENT_MARK = '자동: 무신사 딱지';
+async function syncMusinsaEvents(sheets, items, stamp) {
+  if (!items.length) return;
+  const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${PROMO_SHEET}'!A2:G`, valueRenderOption: 'FORMATTED_VALUE' });
+  const rows = res.data.values || [];
+  const now = `${stamp.date} ${stamp.time}`;
+  const seen = new Set(items.map((x) => String(x.code)));
+  const current = new Map(); // "행사|코드" → item
+  for (const it of items) {
+    for (const ev of musinsaEventLabels(it.labels)) current.set(`${ev}|${it.code}`, it);
+  }
+  const open = new Set();
+  const updates = [];
+  rows.forEach((r, i) => {
+    if (String(r[6] || '').trim() !== AUTO_EVENT_MARK || String(r[2] || '').trim()) return;
+    const key = `${String(r[0] || '').trim()}|${String(r[4] || '').trim()}`;
+    open.add(key);
+    if (!current.has(key) && seen.has(String(r[4] || '').trim())) {
+      updates.push({ range: `'${PROMO_SHEET}'!C${i + 2}`, values: [[now]] });
+    }
+  });
+  const appends = [];
+  for (const [key, it] of current) {
+    if (open.has(key)) continue;
+    appends.push([key.split('|')[0], now, '', it.season || '', String(it.code), it.name || '', AUTO_EVENT_MARK]);
+  }
+  if (updates.length) await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'RAW', data: updates } });
+  if (appends.length) await sheets.spreadsheets.values.append({ spreadsheetId: SPREADSHEET_ID, range: `'${PROMO_SHEET}'!A:G`, valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS', requestBody: { values: appends } });
+  console.log(`   -> '${PROMO_SHEET}' 무신사 행사 딱지: 새로 붙음 ${appends.length}줄 · 사라짐 ${updates.length}줄`);
 }
 function promoNames(promos, code, season, atMs, isComp = false) {
   // 경쟁 상품은 대상 상품코드에 직접 적힌 행사만 (시즌 전체 행사는 우리 상품에만)
