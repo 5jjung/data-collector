@@ -738,6 +738,7 @@ async function main() {
   const promos = await readPromos(sheets);
   const promoAtNow = currentTime().getTime();
   const competitors = await readCompetitors(sheets); // [수정25]
+  await ensureSeasonDropdowns(sheets); // [수정31] 시즌 칸 드롭다운
 
   for (let i = 0; i < uniqueProducts.length; i++) {
     const { code, name, season } = uniqueProducts[i];
@@ -1050,6 +1051,18 @@ async function readPromos(sheets) {
     console.warn(`[경고] '${PROMO_SHEET}' 읽기 실패 (우리행사 칸은 빈칸): ${e.message}`);
     return [];
   }
+}
+// [수정31] '경쟁상품' B열·'우리행사' D열(시즌)에 '시즌설정' 탭 A열 목록 드롭다운 (새 시즌 추가하면 자동 반영)
+async function ensureSeasonDropdowns(sheets) {
+  try {
+    const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title))' });
+    const idOf = (t) => (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === t)?.sheetId;
+    const rule = { condition: { type: 'ONE_OF_RANGE', values: [{ userEnteredValue: "='시즌설정'!$A$2:$A" }] }, showCustomUi: true, strict: false };
+    const requests = [[COMP_SHEET, 1], [PROMO_SHEET, 3]]
+      .filter(([t]) => idOf(t) !== undefined)
+      .map(([t, c]) => ({ setDataValidation: { range: { sheetId: idOf(t), startRowIndex: 1, endRowIndex: 1000, startColumnIndex: c, endColumnIndex: c + 1 }, rule } }));
+    if (requests.length && idOf('시즌설정') !== undefined) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests } });
+  } catch (e) { console.warn(`[경고] 시즌 드롭다운 설정 실패: ${e.message}`); }
 }
 // [수정29] 무신사 행사 딱지(결산 빅세일 등)가 붙은 시각·사라진 시각을 '우리행사' 탭에 자동 기록.
 //   상품·행사마다 한 줄. 붙어 있는 동안은 종료일시 빈칸, 딱지가 사라진 회차에 종료일시를 채움.
