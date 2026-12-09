@@ -88,10 +88,42 @@ function runFooter() {
 //   tags   : 무신사 브랜드 페이지 주소의 tag= 값
 //   ★ 27SS를 추가하려면 아래 주석의 줄을 풀고 tag 값을 실제 무신사 주소에 맞게 바꾸세요.
 //     (무신사 브랜드 페이지에서 시즌 탭을 눌렀을 때 주소창의 tag= 값)
-const VIEWER_SEASONS = [
+// [수정48] 2026-12-09: 이제 '시즌설정' 탭에서 자동으로 읽습니다 (코드 수정 불필요).
+//   시즌설정 A열 시즌(예: 27SS)·B열 ON 이면 수집. D열 '무신사 태그'가 비어 있으면
+//   SS → YYSPRING, YYSUMMER / FW → YYFALL, YYWINTER 로 자동. 다르면 D열에 쉼표로 적기.
+//   시즌설정을 못 읽거나 ON 시즌이 하나도 없으면 아래 기본값으로 동작.
+const DEFAULT_VIEWER_SEASONS = [
   { season: '26FW', tags: ['26FALL', '26WINTER'] },
-  // { season: '27SS', tags: ['27SPRING', '27SUMMER'] },
 ];
+let VIEWER_SEASONS = DEFAULT_VIEWER_SEASONS;
+const SEASON_TAG_COL_TITLE = '무신사 태그';
+const defaultSeasonTags = (season) => {
+  const m = /^(\d{2})(SS|FW)$/.exec(season);
+  if (!m) return [];
+  return m[2] === 'SS' ? [`${m[1]}SPRING`, `${m[1]}SUMMER`] : [`${m[1]}FALL`, `${m[1]}WINTER`];
+};
+// 최신 시즌이 앞 (수집원본·일별 기록의 기본 시즌 = 맨 앞)
+const seasonOrder = (s) => { const m = /^(\d{2})(SS|FW)$/.exec(s); return m ? Number(m[1]) * 2 + (m[2] === 'FW' ? 1 : 0) : -1; };
+async function loadViewerSeasons(sheets) {
+  try {
+    const rows = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: "'시즌설정'!A1:D" })).data.values || [];
+    if (rows.length && !String(rows[0]?.[3] || '').trim()) {
+      await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: "'시즌설정'!D1", valueInputOption: 'RAW', requestBody: { values: [[SEASON_TAG_COL_TITLE]] } });
+    }
+    const on = (v) => v === true || /^(예|y|yes|o|true|on|1)$/i.test(String(v ?? '').trim());
+    const list = [];
+    for (const r of rows.slice(1)) {
+      const season = String(r[0] || '').trim().toUpperCase();
+      if (!/^\d{2}(SS|FW)$/.test(season) || !on(r[1]) || list.some((x) => x.season === season)) continue;
+      const typed = String(r[3] || '').split(/[,\s]+/).map((t) => t.trim().toUpperCase()).filter(Boolean);
+      list.push({ season, tags: typed.length ? typed : defaultSeasonTags(season) });
+    }
+    list.sort((a, b) => seasonOrder(b.season) - seasonOrder(a.season));
+    if (list.length) VIEWER_SEASONS = list;
+    else console.warn('[경고] 시즌설정에 ON 시즌이 없어 기본값(26FW)으로 수집');
+  } catch (e) { console.warn(`[경고] 시즌설정 읽기 실패 → 기본값(26FW)으로 수집: ${e.message}`); }
+  console.log(`[진단] 수집 시즌: ${VIEWER_SEASONS.map((x) => `${x.season}(${x.tags.join(',')})`).join(' / ')}`);
+}
 const listingUrl = (tag) => `https://www.musinsa.com/brand/codegraphy/products?tag=${tag}&gf=A`;
 const SPREADSHEET_ID = process.env.VIEWER_SPREADSHEET_ID;
 // [수정20] 탭 이름 정리 (2026-12-09): 'XXFW좋아요_현황' → 'XXFW_30분기록' (옛 탭은 ensureViewerHistoryTab이 이름만 바꿈)
@@ -926,6 +958,7 @@ async function main() {
   if (!process.env.GOOGLE_SERVICE_ACCOUNT_JSON) throw new Error('GOOGLE_SERVICE_ACCOUNT_JSON 환경변수가 없습니다.');
 
   const sheets = getSheets();
+  await loadViewerSeasons(sheets); // [수정48]
   // [수정4] 설정된 시즌의 누적 탭도 없으면 만들기 (기존 탭은 그대로)
   const seasonLogTabs = VIEWER_SEASONS.map((s) => seasonLogSheet(s.season));
   await ensureSheets(sheets, [SNAPSHOT_SHEET, MISSING_SHEET, ...seasonLogTabs]);
@@ -1603,7 +1636,7 @@ function tabGuideRows() {
   return [
     ['탭 이름', '누가 쓰나', '설명', '보이기'],
     ['상품등록', '사람이 입력', '감시할 우리 상품 목록. 시즌 ON이면 모두 수집·기록. D열은 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열부터 알림 볼 사이즈 체크.', '보임'],
-    ['시즌설정', '사람이 입력', '시즌별 ON/OFF. ON인 시즌 상품만 수집해요. A열 시즌 이름은 경쟁상품·행사 체크의 시즌 선택 목록으로도 쓰여요.', '보임'],
+    ['시즌설정', '사람이 입력', '시즌별 ON/OFF. ON인 시즌 상품만 수집해요. 새 시즌은 줄만 추가하면 자동으로 수집해요(D열 무신사 태그가 비면 SS→봄·여름, FW→가을·겨울). A열 시즌 이름은 경쟁상품·행사 체크의 시즌 선택 목록으로도 쓰여요.', '보임'],
     ['경쟁상품', '사람이 입력', '타사 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣으면 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.', '보임'],
     ['경쟁_비교', '자동 기록', '타사 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.', '보임'],
     ['26FW', '자동 기록', '시즌 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수 현황. 평일 9~18시 30분마다 갱신.', '보임'],
@@ -2093,7 +2126,7 @@ for(const line of snapshotRows){
 let latestUpdated=0;
 console.log(`[진단] 좋아요 최신 스냅샷 ${latestLikes.size}개 로드`);
 // 26FW는 품절 현황 전용. 좋아요 원본 기록은 별도 26FW_30분기록 탭에만 누적.
-// 기존 26FW 행을 절대 삭제하거나 순서를 재배열하지 않는다. 상품번호 중복은 최초 행만 갱신한다.
+// 기존 26FW 행 순서는 바꾸지 않는다. 상품번호 중복은 최초 행만 갱신한다. [수정49] 상품등록에 없는 상품 줄만 지운다.
 for(const season of allSeasons){
   const title=season;
   const previous=await read(`'${title}'!A2:O`);
@@ -2102,6 +2135,7 @@ for(const season of allSeasons){
   const updates=[];
   const registered=new Map(productRows.filter(r=>r.season===season&&r.goodsNo).map(r=>[r.goodsNo,r]));
   const codes=[...new Set([...previousIndex.keys(),...registered.keys()])].filter(g=>/^\d{5,}$/.test(g));
+  const stale=[]; // [수정49] '미등록 (기존 데이터)' 줄 (상품등록에서 빠진 상품)
   for(const goodsNo of codes){
     const r=registered.get(goodsNo);
     const cur=nextState.get(goodsNo)?.old||fetched.get(goodsNo);
@@ -2118,6 +2152,7 @@ for(const season of allSeasons){
     const fresh=isActive&&!!cur&&!cur.error;
     const keepOr=(nowVal,priorVal)=>fresh?nowVal:(nowVal||priorVal||'');
     const v=[goodsNo,cur?.name||r?.enteredName||prior[1]||'',(isActive&&r.enabled)?'ON':'OFF',status,keepOr(sold.join(', '),prior[4]),keepOr(available.join(', '),prior[5]),keepOr(cur?.issueSince?fmt(new Date(cur.issueSince)):'',prior[6]),keepOr(cur?.lastAlert?fmt(new Date(cur.lastAlert)):'',prior[7]),isActive?stamp:prior[8]||'',...(function(){const l=latestLikes.get(goodsNo);if(!l)return [prior[9]??'',prior[10]??'',prior[11]??'',prior[12]??'',prior[13]??''];latestUpdated++;return [l[4]??prior[9]??'',l[5]??prior[10]??'',l[6]??prior[11]??'',l[8]??prior[12]??'',l[9]??prior[13]??''];})(),(function(){const l=latestLikes.get(goodsNo);return l?(String(l[2]||'')+' '+String(l[3]||'')).trim():prior[14]??'';})()];
+    if(!r&&registered.size){stale.push(previousIndex.get(goodsNo)+2);continue;} // [수정49] 상품등록에 없는 상품 줄은 지움
     if(previousIndex.has(goodsNo))updates.push({row:previousIndex.get(goodsNo)+2,v});
     else {const row=previous.length+2;previousIndex.set(goodsNo,previous.length);previous.push(v);updates.push({row,v});}
   }
@@ -2125,6 +2160,15 @@ for(const season of allSeasons){
     const data=updates.slice(i,i+100).map(u=>({range:`'${title}'!A${u.row}:O${u.row}`,values:[u.v]}));
     await sheets.spreadsheets.values.batchUpdate({spreadsheetId:ID,requestBody:{valueInputOption:'RAW',data}});
   }
+  // [수정49] 상품등록에 없는 상품 줄 삭제 (아래쪽부터). 안전장치: 상품등록을 못 읽었거나 지울 줄이 등록 상품 수보다 많으면 지우지 않음
+  if(stale.length&&registered.size&&stale.length<=registered.size){
+    const sid=byName.get(title);
+    if(sid!==undefined){
+      const reqs=[...stale].sort((a,b)=>b-a).map(row=>({deleteDimension:{range:{sheetId:sid,dimension:'ROWS',startIndex:row-1,endIndex:row}}}));
+      await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:reqs}});
+      console.log(`${season} 품절 현황: 상품등록에 없는 상품 ${stale.length}줄 삭제`);
+    }
+  }else if(stale.length)console.warn(`[경고] ${season} 미등록 줄 ${stale.length}개 — 안전장치로 지우지 않음`);
   console.log(`${season} 품절 현황: 기존 행 보존, ${updates.length}개 상품 연결/갱신, 좋아요 최신값 ${latestUpdated}개 갱신`);
 }
 // Keep prior rows for excluded products, remove rows for deleted products only.
