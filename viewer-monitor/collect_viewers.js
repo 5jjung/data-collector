@@ -101,7 +101,7 @@ const OLD_SEASON_LOG_RE = /^(\d{2}(?:SS|FW))좋아요_현황$/; // [수정20] �
 const LIKE_LOG_HEADER = ['상품번호', '상품명', '날짜', '시간', '보는 사람 수', '좋아요', '직전 대비 증감', '오늘 증가분',
   // [수정23] 2026-12-09: 민혁님 수집 항목 전부를 30분 줄에 같이 (I~AA열)
   '구분', '판매 상태', '누적 구매수', '누적 조회수', '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점',
-  '배송', '출고 예정', '도착 예정', '품절임박', '카테고리', '카테고리 코드', '카테고리 순위', '우리행사',
+  '배송', '출고 예정', '도착 예정', '품절임박', '카테고리', '카테고리 코드', '카테고리 순위', '행사', // [수정47] '우리행사' → '행사' (무신사 행사 딱지도 같이 들어가므로)
   // [수정26] 2026-12-09: 무신사 화면의 카테고리 단계(대 > 중 > 소)와 브랜드 (AB~AE열, 수집기 v1.3.0부터)
   '대분류', '중분류', '소분류', '브랜드',
   // [수정40] 직전 회차 대비 누적 구매수 증가 = 그 30분 동안 팔린 수 (AF열)
@@ -112,21 +112,27 @@ const LIKE_LOG_LAST_COL = colLetter(LIKE_LOG_HEADER.length); // AF (32칸)
 
 // [수정40] 30분기록 탭들에서 상품별 마지막 누적 구매수 (A=상품번호, K=누적 구매수). 빈칸은 건너뜀.
 // [수정41] 같은 줄의 품절임박(W열)도 기억 → out.soon (Map 상품번호 → true/false)
-async function lastPurchases(sheets, tabs) {
+// [수정47] 오늘 날짜(C열)의 첫 누적 구매수도 기억 → out.firstToday (일별_판매조회에 어제 줄이 없을 때 '하루 판매' 기준)
+async function lastPurchases(sheets, tabs, today = '') {
   const out = new Map();
   out.soon = new Map();
+  out.firstToday = new Map();
+  const [ty, tm, td] = String(today).split('-').map(Number);
+  const todaySerial = ty ? (Date.UTC(ty, tm - 1, td) - Date.UTC(1899, 11, 30)) / 86400000 : null;
+  const isToday = (c) => (typeof c === 'number' ? Math.floor(c) === todaySerial : String(c ?? '').trim() === today);
   for (const tab of tabs) {
     try {
       const r = await sheets.spreadsheets.values.batchGet({
-        spreadsheetId: SPREADSHEET_ID, ranges: [`'${tab}'!A2:A`, `'${tab}'!K2:K`, `'${tab}'!W2:W`], valueRenderOption: 'UNFORMATTED_VALUE',
+        spreadsheetId: SPREADSHEET_ID, ranges: [`'${tab}'!A2:A`, `'${tab}'!K2:K`, `'${tab}'!W2:W`, `'${tab}'!C2:C`], valueRenderOption: 'UNFORMATTED_VALUE',
       });
-      const a = r.data.valueRanges?.[0]?.values || [], k = r.data.valueRanges?.[1]?.values || [], w = r.data.valueRanges?.[2]?.values || [];
+      const a = r.data.valueRanges?.[0]?.values || [], k = r.data.valueRanges?.[1]?.values || [], w = r.data.valueRanges?.[2]?.values || [], c = r.data.valueRanges?.[3]?.values || [];
       for (let i = 0; i < a.length; i++) {
         const code = String(a[i]?.[0] ?? '').trim();
         const v = k[i]?.[0];
         if (!code || v === undefined || v === '' || !Number.isFinite(Number(v))) continue;
         out.set(code, Number(v));
         out.soon.set(code, String(w[i]?.[0] ?? '').trim() === 'Y');
+        if (today && !out.firstToday.has(code) && isToday(c[i]?.[0])) out.firstToday.set(code, Number(v));
       }
     } catch (e) { console.warn(`[경고] '${tab}' 직전 구매수 읽기 실패: ${e.message}`); }
   }
@@ -700,6 +706,16 @@ async function ensureLogHeader(sheets, sheetName) {
   const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!A1:${LIKE_LOG_LAST_COL}1` });
   const first = (res.data.values || [])[0] || [];
   if (first.some((v) => String(v).trim())) {
+    // [수정47] 제목 오타·옛 이름 바로잡기 ('상품번화' → '상품번호', '우리행사' → '행사')
+    const fixes = [];
+    first.forEach((v, i) => {
+      const t = String(v || '').trim();
+      if ((t === '상품번화' && i === 0) || (t === '우리행사' && LIKE_LOG_HEADER[i] === '행사')) fixes.push({ range: `'${sheetName}'!${colLetter(i + 1)}1`, values: [[LIKE_LOG_HEADER[i]]] });
+    });
+    if (fixes.length) {
+      await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'RAW', data: fixes } });
+      console.log(`   [안내] '${sheetName}' 제목 ${fixes.length}칸 바로잡음`);
+    }
     // [수정23] 기존 탭은 A~H 제목(사람이 고친 오타 포함)은 그대로 두고, I열부터 빈 제목만 채움
     // [수정26] 뒤에 새로 생긴 칸(AB~AE 등)도 비어 있는 제목부터 채움
     let from = 8;
@@ -1092,7 +1108,7 @@ async function main() {
   const rankCats = [...new Set([...all, ...extras].map((p) => detailOf(p.code)?.detail?.category?.code).filter(Boolean))];
   let logRanks = new Map();
   try { logRanks = rankCats.length ? await fetchCategoryRanks(rankCats) : new Map(); } catch (e) { console.warn(`[경고] 카테고리 순위 실패: ${e.message}`); }
-  const prevBuy = await lastPurchases(sheets, VIEWER_SEASONS.map(({ season }) => seasonLogSheet(season))); // [수정40]
+  const prevBuy = await lastPurchases(sheets, VIEWER_SEASONS.map(({ season }) => seasonLogSheet(season)), stamp.date); // [수정40] [수정47]
   const ext = (p) => {
     const st = detailOf(p.code);
     const kind = p.kind || KIND_OURS, isComp = kind === KIND_COMP;
@@ -1156,7 +1172,7 @@ async function main() {
   // [수정17] 누적 구매수·누적 조회수 하루 기록 (실패해도 아래 알림은 계속)
   const seasonOfAll = new Map([...all, ...extras].map((p) => [p.code, p.season]));
   const kindOfCode = (code) => (competitors.has(code) && !extCodes.has(code) ? KIND_COMP : KIND_OURS); // [수정25]
-  try { const daySales = await writeSalesDaily(sheets, [...all, ...extras], browserCache /* [수정43] 알림 OFF·타사 상품 좋아요도 */, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === KIND_COMP), kindOfCode);
+  try { const daySales = await writeSalesDaily(sheets, [...all, ...extras], browserCache /* [수정43] 알림 OFF·타사 상품 좋아요도 */, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === KIND_COMP), kindOfCode, prevBuy.firstToday);
     for (const [code, v] of daySales || []) if (alertInfo.has(code)) alertInfo.get(code).day = v;
     await mirrorSalesToRaw(sheets, VIEWER_SEASONS[0].season, daySales.rows, stamp.date); } // [수정44]
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
@@ -1225,7 +1241,7 @@ const SALES_HEADER = [
   '날짜', '상품번호', '상품명', '누적 구매수', '누적 조회수', '하루 판매', '하루 조회', '마지막 확인',
   '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점', '배송', '출고 예정', '도착 예정', '품절임박',
   '카테고리', '카테고리 순위',
-  '카테고리 코드', '우리행사', // [수정23]
+  '카테고리 코드', '행사', // [수정23] [수정47] '우리행사' → '행사'
   '구분', // [수정25] 우리/경쟁
   '대분류', '중분류', '소분류', '브랜드', // [수정26]
   // [수정39] 민혁님 일별요약 항목: 그날 30분 회차를 모아 계산 (같은 크롬 수집 회차는 한 번만 셈)
@@ -1340,10 +1356,10 @@ async function readPromos(sheets) {
       const codes = String(r[4] ?? '').split(/[\s,]+/).map((x) => x.trim()).filter((x) => /^\d{5,}$/.test(x));
       promos.push({ name, start: toMs(r[1], false), end: toMs(r[2], true), season: String(r[3] || '').trim().toUpperCase(), codes: codes.length ? new Set(codes) : null });
     }
-    console.log(`[진단] 우리행사 ${promos.length}개 읽음`);
+    console.log(`[진단] 행사 체크 ${promos.length}개 읽음`);
     return promos;
   } catch (e) {
-    console.warn(`[경고] '${PROMO_SHEET}' 읽기 실패 (우리행사 칸은 빈칸): ${e.message}`);
+    console.warn(`[경고] '${PROMO_SHEET}' 읽기 실패 (행사 칸은 빈칸): ${e.message}`);
     return [];
   }
 }
@@ -1424,13 +1440,20 @@ async function collectReviewItems(sheets, details, cache, stamp) {
   }
   const firstRun = rows.length <= 1; // 처음 만드는 날은 지금 붙어 있는 딱지를 기준으로 삼고 알리지 않음
   const appends = [];
+  const colorFills = []; // [수정47] 예전에 색 없이 적힌 딱지는 색이 보이면 C열만 채움 (판정은 그대로)
+  const colorOf = new Map(rows.slice(1).map((r, i) => [String(r[0] || '').trim(), { row: i + 2, bg: String(r[2] || '').trim() }]));
   for (const [n, x] of seen) {
-    if (known.has(n)) continue;
+    if (known.has(n)) {
+      const c = colorOf.get(n), bg = String(x.bg || '').trim();
+      if (c && !c.bg && bg) colorFills.push({ range: `'${LABEL_SHEET}'!C${c.row}`, values: [[bg]] });
+      continue;
+    }
     const hasColor = x.bg === null ? null : !!String(x.bg || '').trim();
     const judged = hasColor === null ? (NON_EVENT_LABELS.includes(n) ? '행사 아님' : '행사') : (hasColor ? '행사' : '행사 아님');
     appends.push([n, x.code || '', x.bg || '', judged, now, firstRun ? '기준(알림 안 함)' : '']);
     if (!firstRun) known.set(n, { row: null, sent: '' });
   }
+  if (colorFills.length) await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'RAW', data: colorFills } });
   if (appends.length) await sheets.spreadsheets.values.append({ spreadsheetId: SPREADSHEET_ID, range: `'${LABEL_SHEET}'!A:F`, valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS', requestBody: { values: appends } });
   // 아직 안 알린 새 딱지 (지금 append한 것 포함)
   const after = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${LABEL_SHEET}'!A1:F` })).data.values || [];
@@ -1438,7 +1461,7 @@ async function collectReviewItems(sheets, details, cache, stamp) {
   after.slice(1).forEach((r, i) => {
     if (String(r[0] || '').trim() && !String(r[5] || '').trim()) {
       pendingRows.push(i + 2);
-      lines.push(`새 무신사 딱지 *'${r[0]}'* — '${r[3]}'(으)로 처리함 (색: ${r[2] || '없음'}). ${r[3] === '행사' ? "'우리행사' 칸과 '행사 체크' 탭에 기록 중" : '행사 기록에서 뺌'}. 틀리면 알려 주세요.`);
+      lines.push(`새 무신사 딱지 *'${r[0]}'* — '${r[3]}'(으)로 처리함 (색: ${r[2] || '없음'}). ${r[3] === '행사' ? "'행사' 칸과 '행사 체크' 탭에 기록 중" : '행사 기록에서 뺌'}. 틀리면 알려 주세요.`);
     }
   });
   // ② 형식 이상
@@ -1641,7 +1664,7 @@ async function writeCompareTab(sheets, competitors, items, info, detailOf, stamp
   }
 }
 
-async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '', kindOf = () => KIND_OURS) {
+async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '', kindOf = () => KIND_OURS, firstToday = new Map()) {
   const fresh = [];
   // [수정22] 보는 사람 목록(products)에 없는 상품(알림 OFF·품절 감시만 하는 상품 등)도
   //   크롬 수집 값이 있으면 모두 기록. 이름은 products → 상세 이름 순.
@@ -1719,7 +1742,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
     const d = f.d;
     const row = [
       stamp.date, f.code, f.name, v(f.buy), v(f.view),
-      pv ? dailyDiff(f.buy, pv.buy, true) : '',
+      pv ? dailyDiff(f.buy, pv.buy, true) : (firstToday.has(f.code) ? dailyDiff(f.buy, firstToday.get(f.code), true) : ''), // [수정47] 어제 줄 없으면 오늘 첫 기록 기준
       pv ? dailyDiff(f.view, pv.view, false) : '',
       `${stamp.date} ${stamp.time}`,
       v(d.price?.normal), v(d.price?.sale), v(d.price?.discountRate), v(d.price?.final),
