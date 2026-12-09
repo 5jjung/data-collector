@@ -109,7 +109,7 @@ function colLetter(n) { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = 
 const LIKE_LOG_LAST_COL = colLetter(LIKE_LOG_HEADER.length); // AE (31칸)
 // [수정28] 무신사 딱지 중 '행사' 표시(결산 빅세일 등)를 우리행사 칸에 같이 넣음.
 //   늘 붙어 있는 속성 딱지는 제외. 새 속성 딱지가 행사로 잘못 잡히면 아래 목록에 추가하면 됨.
-const NON_EVENT_LABELS = ['무신사단독', '단독', '아울렛', 'earth', '무신사에디션', '무신사 스탠다드', '부티크', '무료배송', '해외배송', '예약배송', '예약', '스페셜오더', '리퍼브', '중고'];
+const NON_EVENT_LABELS = ['무신사단독', '단독', '아울렛', 'earth', '무신사에디션', '무신사 스탠다드', '부티크', '무료배송', '해외배송', '예약배송', '예약', '스페셜오더', '리퍼브', '중고', 'K-커넥트'];
 function musinsaEventLabels(labels) {
   return [...new Set((labels || []).map((n) => String(n || '').trim()).filter((n) => n && !NON_EVENT_LABELS.includes(n)))];
 }
@@ -1100,8 +1100,11 @@ async function syncMusinsaEvents(sheets, items, stamp) {
   }
   const open = new Set();
   const updates = [];
+  const clears = [];
   rows.forEach((r, i) => {
     if (!String(r[6] || '').trim().startsWith(AUTO_EVENT_MARK) || String(r[2] || '').trim()) return;
+    // 나중에 제외 목록에 넣은 딱지(예: K-커넥트)의 자동 줄은 지움
+    if (NON_EVENT_LABELS.includes(String(r[0] || '').trim())) { clears.push(`'${PROMO_SHEET}'!A${i + 2}:G${i + 2}`); return; }
     const key = `${String(r[0] || '').trim()}|${String(r[4] || '').trim()}`;
     open.add(key);
     if (!current.has(key) && seen.has(String(r[4] || '').trim())) {
@@ -1115,6 +1118,7 @@ async function syncMusinsaEvents(sheets, items, stamp) {
     appends.push([key.split('|')[0], now, '', it.season || '', String(it.code), it.name || '', AUTO_EVENT_MEMO_START]);
   }
   if (updates.length) await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'RAW', data: updates } });
+  if (clears.length) await sheets.spreadsheets.values.batchClear({ spreadsheetId: SPREADSHEET_ID, requestBody: { ranges: clears } });
   if (appends.length) await sheets.spreadsheets.values.append({ spreadsheetId: SPREADSHEET_ID, range: `'${PROMO_SHEET}'!A:G`, valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS', requestBody: { values: appends } });
   console.log(`   -> '${PROMO_SHEET}' 무신사 행사 딱지: 새로 붙음 ${appends.length}줄 · 사라짐 ${updates.length / 2}줄`);
 }
