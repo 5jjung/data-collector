@@ -110,11 +110,13 @@ const LIKE_LOG_LAST_COL = colLetter(LIKE_LOG_HEADER.length); // AE (31칸)
 // [수정28] 무신사 딱지 중 '행사' 표시(결산 빅세일 등)를 우리행사 칸에 같이 넣음.
 //   늘 붙어 있는 속성 딱지는 제외. 새 속성 딱지가 행사로 잘못 잡히면 아래 목록에 추가하면 됨.
 const NON_EVENT_LABELS = ['무신사단독', '단독', '아울렛', 'earth', '무신사에디션', '무신사 스탠다드', '부티크', '무료배송', '해외배송', '예약배송', '예약', '스페셜오더', '리퍼브', '중고', 'K-커넥트'];
-function musinsaEventLabels(labels) {
+// [수정35] 수집기 v1.3.1부터는 딱지 색으로 자동 구분: 배경색 있는 딱지 = 행사. (옛 데이터는 위 제외 목록으로 구분)
+function musinsaEventLabels(labels, info) {
+  if (Array.isArray(info) && info.length) return [...new Set(info.filter((x) => x && x.name && String(x.bg || '').trim()).map((x) => String(x.name).trim()))];
   return [...new Set((labels || []).map((n) => String(n || '').trim()).filter((n) => n && !NON_EVENT_LABELS.includes(n)))];
 }
 function withMusinsaEvents(promoText, d) {
-  const ev = musinsaEventLabels(d && d.labels);
+  const ev = musinsaEventLabels(d && d.labels, d && d.labelInfo);
   const all = [...String(promoText || '').split('·').map((x) => x.trim()).filter(Boolean), ...ev];
   return [...new Set(all)].join('·');
 }
@@ -913,7 +915,7 @@ async function main() {
   // [수정29] 무신사 행사 딱지 시작·종료 시각 → '우리행사' 탭
   try {
     const evItems = [...all, ...extras].map((p) => ({ p, st: detailOf(p.code) })).filter((x) => x.st)
-      .map(({ p, st }) => ({ code: p.code, name: p.name || st.detail.goodsNm || '', season: p.season || '', labels: st.detail.labels || [] }));
+      .map(({ p, st }) => ({ code: p.code, name: p.name || st.detail.goodsNm || '', season: p.season || '', labels: st.detail.labels || [], labelInfo: st.detail.labelInfo }));
     await syncMusinsaEvents(sheets, evItems, stamp);
   } catch (e) { console.warn(`[경고] 무신사 행사 기간 기록 실패: ${e.message}`); }
 
@@ -1096,15 +1098,17 @@ async function syncMusinsaEvents(sheets, items, stamp) {
   const seen = new Set(items.map((x) => String(x.code)));
   const current = new Map(); // "행사|코드" → item
   for (const it of items) {
-    for (const ev of musinsaEventLabels(it.labels)) current.set(`${ev}|${it.code}`, it);
+    for (const ev of musinsaEventLabels(it.labels, it.labelInfo)) current.set(`${ev}|${it.code}`, it);
   }
+  // 색 없는 딱지로 확인된 이름 (예전에 행사로 잘못 들어간 자동 줄 정리용)
+  const nonEvent = new Set(items.flatMap((it) => (it.labelInfo || []).filter((x) => x && x.name && !String(x.bg || '').trim()).map((x) => String(x.name).trim())));
   const open = new Set();
   const updates = [];
   const clears = [];
   rows.forEach((r, i) => {
     if (!String(r[6] || '').trim().startsWith(AUTO_EVENT_MARK) || String(r[2] || '').trim()) return;
     // 나중에 제외 목록에 넣은 딱지(예: K-커넥트)의 자동 줄은 지움
-    if (NON_EVENT_LABELS.includes(String(r[0] || '').trim())) { clears.push(`'${PROMO_SHEET}'!A${i + 2}:G${i + 2}`); return; }
+    if (NON_EVENT_LABELS.includes(String(r[0] || '').trim()) || nonEvent.has(String(r[0] || '').trim())) { clears.push(`'${PROMO_SHEET}'!A${i + 2}:G${i + 2}`); return; }
     const key = `${String(r[0] || '').trim()}|${String(r[4] || '').trim()}`;
     open.add(key);
     if (!current.has(key) && seen.has(String(r[4] || '').trim())) {
