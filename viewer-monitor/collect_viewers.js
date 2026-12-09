@@ -469,6 +469,16 @@ async function appendLog(sheets, rows, sheetName = SHEET_NAME) {
 // [수정4] 새 시즌 누적 탭(예: 27SS_30분기록)이 비어 있으면 1행에 제목만 넣음.
 //   이미 무언가 들어 있으면(26FW처럼) 아무것도 하지 않습니다.
 async function ensureLogHeader(sheets, sheetName) {
+  // [수정23-보완] 탭 칸 수가 27칸보다 적으면 칸부터 늘림 (기존 탭은 A~H 8칸뿐이라 I1 쓰기가 막혔음)
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title,gridProperties(columnCount)))' });
+  const prop = (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === sheetName);
+  const need = LIKE_LOG_HEADER.length;
+  if (prop && (prop.gridProperties?.columnCount || 0) < need) {
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
+      { appendDimension: { sheetId: prop.sheetId, dimension: 'COLUMNS', length: need - (prop.gridProperties?.columnCount || 0) } },
+    ] } });
+    console.log(`   [안내] '${sheetName}' 탭 칸을 ${need}칸으로 늘림`);
+  }
   const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!A1:${LIKE_LOG_LAST_COL}1` });
   const first = (res.data.values || [])[0] || [];
   if (first.some((v) => String(v).trim())) {
@@ -688,6 +698,9 @@ async function main() {
     const reg = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: "'상품등록'!A2:B" })).data.values || [];
     for (const r of reg) { const c = String(r[1] || '').trim(); if (/^\d{5,}$/.test(c) && !seasonOfCode.has(c)) seasonOfCode.set(c, String(r[0] || '').trim().toUpperCase()); }
   } catch (e) { console.warn(`[경고] 상품등록 시즌 읽기 실패: ${e.message}`); }
+  // [수정24] 우리행사
+  const promos = await readPromos(sheets);
+  const promoAtNow = currentTime().getTime();
 
   for (let i = 0; i < uniqueProducts.length; i++) {
     const { code, name, season } = uniqueProducts[i];
@@ -811,7 +824,7 @@ async function main() {
   try { logRanks = rankCats.length ? await fetchCategoryRanks(rankCats) : new Map(); } catch (e) { console.warn(`[경고] 카테고리 순위 실패: ${e.message}`); }
   const ext = (p) => {
     const st = detailOf(p.code);
-    if (!st) return ['우리', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', ''];
+    if (!st) return ['우리', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', promoNames(promos, p.code, p.season, promoAtNow)];
     const d = st.detail, s = st.stat || {}, v = (x) => (x === null || x === undefined ? '' : x);
     const cat = d.category?.code;
     return ['우리', v(d.goodsSaleType), v(s.purchaseTotal), v(s.pageViewTotal),
@@ -820,7 +833,7 @@ async function main() {
       v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), v(cat), cat && logRanks.has(cat) ? (logRanks.get(cat).get(String(p.code)) ?? '') : '',
-      '']; // 우리행사: '우리행사' 탭 연결 후 채움
+      promoNames(promos, p.code, p.season, promoAtNow)]; // [수정24] 우리행사
   };
   const toRow = (p) => [
     p.code, p.name, p.date, p.time, p.viewers,
@@ -851,7 +864,8 @@ async function main() {
   else console.warn('[경고] 좋아요 API 데이터 0개: 기존 좋아요 스냅샷 보존');
   await writeMissing(sheets, missingMap);
   // [수정17] 누적 구매수·누적 조회수 하루 기록 (실패해도 아래 알림은 계속)
-  try { await writeSalesDaily(sheets, all, browserCache, stamp); }
+  const seasonOfAll = new Map([...all, ...extras].map((p) => [p.code, p.season]));
+  try { await writeSalesDaily(sheets, all, browserCache, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow)); }
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
 
   // 보는인원은 기준 미달이지만 좋아요가 확 붙은 상품
@@ -942,7 +956,56 @@ async function fetchCategoryRanks(codes) {
   return out;
 }
 
-async function writeSalesDaily(sheets, products, cache, stamp) {
+// ─────────────────────────────────────────────────────────
+// [수정24] '우리행사' 탭 (2026-12-09): 사람이 행사 기간·대상을 적으면,
+//   기록할 때마다 그 시각에 걸린 행사명을 30분 기록·일별 기록의 '우리행사' 칸에 찍음.
+//   대상 상품코드가 비어 있으면 그 시즌 전체(시즌도 비면 전 상품). 날짜만 적은 종료일은 그날 끝까지.
+// ─────────────────────────────────────────────────────────
+const PROMO_SHEET = '우리행사';
+const PROMO_HEADER = ['행사명', '시작일시', '종료일시', '시즌', '대상 상품코드', '내용', '메모'];
+async function readPromos(sheets) {
+  try {
+    await ensureSheets(sheets, [PROMO_SHEET]);
+    const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${PROMO_SHEET}'!A1:G`, valueRenderOption: 'UNFORMATTED_VALUE' });
+    const rows = res.data.values || [];
+    if (!rows.length || !rows[0].some((v) => String(v).trim())) {
+      await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: `'${PROMO_SHEET}'!A1`, valueInputOption: 'RAW', requestBody: { values: [PROMO_HEADER] } });
+      console.log(`   [안내] '${PROMO_SHEET}' 탭 제목줄 추가`);
+      return [];
+    }
+    // 시트 날짜(일련번호, 한국시간 기준) → ms. 글자로 적은 날짜도 받음.
+    const toMs = (v, isEnd) => {
+      if (typeof v === 'number') {
+        const ms = Math.round((v - 25569) * 86400000) - 9 * 3600000;
+        return isEnd && Number.isInteger(v) ? ms + 86400000 - 1 : ms;
+      }
+      const t = String(v || '').trim();
+      if (!t) return null;
+      const dateOnly = /^\d{4}[-./]\d{1,2}[-./]\d{1,2}$/.test(t);
+      const ms = Date.parse(t.replace(/[./]/g, '-').replace(' ', 'T') + (dateOnly ? 'T00:00:00+09:00' : (/[zZ+]/.test(t.slice(10)) ? '' : '+09:00')));
+      if (!Number.isFinite(ms)) return null;
+      return isEnd && dateOnly ? ms + 86400000 - 1 : ms;
+    };
+    const promos = [];
+    for (const r of rows.slice(1)) {
+      const name = String(r[0] || '').trim();
+      if (!name) continue;
+      const codes = String(r[4] ?? '').split(/[\s,]+/).map((x) => x.trim()).filter((x) => /^\d{5,}$/.test(x));
+      promos.push({ name, start: toMs(r[1], false), end: toMs(r[2], true), season: String(r[3] || '').trim().toUpperCase(), codes: codes.length ? new Set(codes) : null });
+    }
+    console.log(`[진단] 우리행사 ${promos.length}개 읽음`);
+    return promos;
+  } catch (e) {
+    console.warn(`[경고] '${PROMO_SHEET}' 읽기 실패 (우리행사 칸은 빈칸): ${e.message}`);
+    return [];
+  }
+}
+function promoNames(promos, code, season, atMs) {
+  return promos.filter((p) => (p.start === null || p.start <= atMs) && (p.end === null || atMs <= p.end)
+    && (p.codes ? p.codes.has(String(code)) : (!p.season || p.season === season))).map((p) => p.name).join('·');
+}
+
+async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '') {
   const fresh = [];
   // [수정22] 보는 사람 목록(products)에 없는 상품(알림 OFF·품절 감시만 하는 상품 등)도
   //   크롬 수집 값이 있으면 모두 기록. 이름은 products → 상세 이름 순.
@@ -1019,7 +1082,7 @@ async function writeSalesDaily(sheets, products, cache, stamp) {
       v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), rankOf(f),
-      v(d.category?.code), '', // [수정23] 우리행사는 '우리행사' 탭 연결 후 채움
+      v(d.category?.code), promoOf(f.code), // [수정24]
     ];
     const at = todayRow.get(f.code);
     if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:${SALES_LAST_COL}${at}`, values: [row] });
