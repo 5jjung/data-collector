@@ -176,7 +176,7 @@ function catBrandCols(d) {
 //   'skip_off' : D열이 OFF인 상품만 빼고, 상품등록에 없는 상품은 계속 알림
 const LISTING_ALERT_POLICY = 'on_only';
 const SNAPSHOT_SHEET = '좋아요_현황';     // 직전 좋아요 값 보관 탭 (없으면 자동 생성)
-const SALES_SPIKE_THRESHOLD = Number(process.env.SALES_SPIKE_THRESHOLD || 10); // [수정41] 30분간 구매가 이만큼 늘면 판매 급등 알림
+const SALES_SPIKE_THRESHOLD = Number(process.env.SALES_SPIKE_THRESHOLD || 50); // [수정41][수정42] 30분간 구매가 이만큼 늘면 판매 급등 알림 (사용자: 50개)
 const MISSING_SHEET = '품절_추적';        // 리스팅에서 사라진 상품 보관 탭 (없으면 자동 생성)
 const VIEWER_THRESHOLD = 50;             // 보는인원 알림 기준
 const LIKE_SPIKE_THRESHOLD = 10;         // 30분간 좋아요가 이만큼 늘면 별도 알림
@@ -623,14 +623,15 @@ function viewerStockSlackAllowed(date = currentTime()) {
   return isStockSlackTime(date);
 }
 
-// [수정41] 알림 줄 뒤에 붙는 추가 정보: 30분 판매 / 오늘 판매 · 최종가(할인율) · 행사 · 카테고리 순위 · 품절임박
+// [수정41] 판매 급등·품절임박 알림 줄 뒤에 붙는 추가 정보 ([수정42] 기존 보는사람·좋아요·품절 알림엔 안 붙임): 30분 판매 / 오늘 판매 · 최종가(할인율) · 행사 · 카테고리 순위 · 품절임박
 function alertTail(info, code) {
   const x = info && info.get(String(code));
   if (!x) return '';
   const parts = [];
   const sale = (v) => (typeof v === 'number' ? `${v >= 0 ? '+' : ''}${v}개` : v);
-  const s30 = x.buy30 !== '' && x.buy30 !== null ? `30분 ${sale(x.buy30)}` : '';
-  const sDay = x.day !== '' && x.day !== null && x.day !== undefined ? `오늘 ${sale(x.day)}` : '';
+  const shown = (v) => typeof v === 'number' && v > 0; // [수정42] 0개·숨김은 안 보임
+  const s30 = shown(x.buy30) ? `30분 ${sale(x.buy30)}` : '';
+  const sDay = shown(x.day) ? `오늘 ${sale(x.day)}` : '';
   if (s30 || sDay) parts.push(`🛒 ${[s30, sDay].filter(Boolean).join(' / ')}`);
   if (x.final !== null) parts.push(`${x.final.toLocaleString('ko-KR')}원${x.rate ? `(${x.rate}%)` : ''}`);
   if (x.events) parts.push(`🏷 ${x.events}`);
@@ -683,7 +684,7 @@ async function sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp
       const likePart =
         h.like === null ? '' :
         `  ·  ♥ ${h.like.toLocaleString('ko-KR')}${h.delta ? ` (${signed(h.delta)})` : ''}`;
-      return `${i + 1}. *<${h.url}|${h.name}>* — *${h.viewers}명*${likePart}${alertTail(info, h.code)}`;
+      return `${i + 1}. *<${h.url}|${h.name}>* — *${h.viewers}명*${likePart}`; // [수정42] 기존 형식 유지
     }).join('\n');
 
     blocks.push(
@@ -695,7 +696,7 @@ async function sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp
   if (spikes.length > 0) {
     const sorted = [...spikes].sort((a, b) => b.delta - a.delta);
     const lines = sorted.map((h, i) =>
-      `${i + 1}. *<${h.url}|${h.name}>* — ♥ ${h.like.toLocaleString('ko-KR')} *(${signed(h.delta)})*  ·  ${h.viewers ?? '-'}명 보는 중${alertTail(info, h.code)}`
+      `${i + 1}. *<${h.url}|${h.name}>* — ♥ ${h.like.toLocaleString('ko-KR')} *(${signed(h.delta)})*  ·  ${h.viewers ?? '-'}명 보는 중`
     ).join('\n');
 
     blocks.push(`💗 좋아요 급등 (30분간 +${LIKE_SPIKE_THRESHOLD} 이상)\n\n${lines}`);
@@ -719,7 +720,7 @@ async function sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp
     const sorted = [...soldOut].sort((a, b) => (b.like ?? 0) - (a.like ?? 0));
     const lines = sorted.map((m, i) =>
       `${i + 1}. *<${productUrl(m.code)}|${m.name}>*` +
-      (m.like !== null ? `  ·  ♥ ${m.like.toLocaleString('ko-KR')}` : '') + alertTail(info, m.code)
+      (m.like !== null ? `  ·  ♥ ${m.like.toLocaleString('ko-KR')}` : '')
     ).join('\n');
 
     blocks.push(`🚨 전체 품절로 내려감 — 재고 추가 검토\n\n${lines}`);
