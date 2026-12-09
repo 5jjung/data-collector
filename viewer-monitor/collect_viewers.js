@@ -84,7 +84,7 @@ function runFooter() {
 
 // ===== 설정 =====
 // [수정4] 시즌별 좋아요 수집 설정.
-//   season : 시트 탭 이름 앞부분 (예: 26FW → '26FW좋아요_현황' 탭에 누적)
+//   season : 시트 탭 이름 앞부분 (예: 26FW → '26FW_30분기록' 탭에 누적)
 //   tags   : 무신사 브랜드 페이지 주소의 tag= 값
 //   ★ 27SS를 추가하려면 아래 주석의 줄을 풀고 tag 값을 실제 무신사 주소에 맞게 바꾸세요.
 //     (무신사 브랜드 페이지에서 시즌 탭을 눌렀을 때 주소창의 tag= 값)
@@ -94,8 +94,10 @@ const VIEWER_SEASONS = [
 ];
 const listingUrl = (tag) => `https://www.musinsa.com/brand/codegraphy/products?tag=${tag}&gf=A`;
 const SPREADSHEET_ID = process.env.VIEWER_SPREADSHEET_ID;
-const SHEET_NAME = '26FW좋아요_현황';   // 기존 시트1을 이름만 변경하여 누적 기록 유지 (26FW 전용)
-const seasonLogSheet = (season) => `${season}좋아요_현황`; // 시즌별 누적 탭 이름 규칙
+// [수정20] 탭 이름 정리 (2026-12-09): 'XXFW좋아요_현황' → 'XXFW_30분기록' (옛 탭은 ensureViewerHistoryTab이 이름만 바꿈)
+const SHEET_NAME = '26FW_30분기록';   // 26FW 30분 기록 (옛 이름 26FW좋아요_현황, 그 전엔 시트1)
+const seasonLogSheet = (season) => `${season}_30분기록`; // 시즌별 누적 탭 이름 규칙
+const OLD_SEASON_LOG_RE = /^(\d{2}(?:SS|FW))좋아요_현황$/; // [수정20] 옛 이름 규칙
 const LIKE_LOG_HEADER = ['상품번호', '상품명', '날짜', '시간', '보는 사람 수', '좋아요', '직전 대비 증감', '오늘 증가분'];
 // [수정3] 리스팅 이탈 품절 알림(🚨/⚠️/↩️)을 상품등록 D열 감시와 맞춥니다.
 //   'on_only'  : 상품등록 D열 ON + 시즌설정 ON 인 상품만 알림 (권장, 기본값)
@@ -448,7 +450,7 @@ async function writeMissing(sheets, missingMap) {
 }
 
 // 기록용 탭에 추가 (A~H열) — append(맨 아래에 붙이기)만 사용. 기존 행은 절대 건드리지 않음.
-// [수정4] 시즌별 탭 이름을 받도록 변경 (기본값은 기존 26FW좋아요_현황)
+// [수정4] 시즌별 탭 이름을 받도록 변경 (기본값은 26FW_30분기록)
 async function appendLog(sheets, rows, sheetName = SHEET_NAME) {
   await sheets.spreadsheets.values.append({
     spreadsheetId: SPREADSHEET_ID,
@@ -460,7 +462,7 @@ async function appendLog(sheets, rows, sheetName = SHEET_NAME) {
   console.log(`   -> '${sheetName}' 탭에 ${rows.length}개 행 기록 완료`);
 }
 
-// [수정4] 새 시즌 누적 탭(예: 27SS좋아요_현황)이 비어 있으면 1행에 제목만 넣음.
+// [수정4] 새 시즌 누적 탭(예: 27SS_30분기록)이 비어 있으면 1행에 제목만 넣음.
 //   이미 무언가 들어 있으면(26FW처럼) 아무것도 하지 않습니다.
 async function ensureLogHeader(sheets, sheetName) {
   const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!A1:H1` });
@@ -777,7 +779,7 @@ async function main() {
   ];
   const logRows = loggable.map(toRow);
 
-  // [수정4] 시즌별 탭에 나눠서 append (26FW 상품은 기존과 똑같이 26FW좋아요_현황으로)
+  // [수정4] 시즌별 탭에 나눠서 append (26FW 상품은 26FW_30분기록으로)
   if (logRows.length > 0) {
     for (const { season } of VIEWER_SEASONS) {
       const rows = loggable.filter((p) => p.season === season).map(toRow);
@@ -825,7 +827,7 @@ async function main() {
 }
 
 // ─────────────────────────────────────────────────────────
-// [수정17] 누적 구매수·누적 조회수 → '누적_구매조회' 탭 (2026-12-08)
+// [수정17] 누적 구매수·누적 조회수 → '일별_판매조회' 탭 (2026-12-08, [수정20]에서 '누적_구매조회'에서 이름 변경)
 //   크롬 수집기(v1.1.0~)가 상품 상세와 함께 /stat 을 받아
 //   '브라우저_수집' D열 JSON 안의 stat: { purchaseTotal, pageViewTotal } 로 넣어 줍니다.
 //   상품·날짜마다 한 줄. 같은 날에는 30분마다 그 줄을 최신 값으로 덮어씁니다
@@ -837,7 +839,8 @@ async function main() {
 //   [수정19] 수집기 v1.2.0부터 같은 줄에 가격·딱지·리뷰·배송·카테고리와
 //   세부 카테고리 실시간 순위(TOP100, 밖이면 빈칸)도 같이 적습니다. (그날 마지막 값)
 // ─────────────────────────────────────────────────────────
-const SALES_SHEET = '누적_구매조회';
+const SALES_SHEET = '일별_판매조회';
+const OLD_SALES_SHEET = '누적_구매조회'; // [수정20] 옛 이름
 const SALES_HEADER = [
   '날짜', '상품번호', '상품명', '누적 구매수', '누적 조회수', '하루 판매', '하루 조회', '마지막 확인',
   '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점', '배송', '출고 예정', '도착 예정', '품절임박',
@@ -1134,7 +1137,7 @@ const state=new Map(stateRows.filter(r=>r[0]).map(r=>[String(r[0]),{old:safeJSON
 const productRows=rows.map((r,i)=>({index:i,season:String(r[0]||'').trim().toUpperCase(),goodsNo:/^\d{5,}$/.test(String(r[1]||'').trim())?String(r[1]).trim():null,enteredName:String(r[2]||'').trim(),enabled:r[3]===true||truth(r[3]),raw:r}));
 // ON 시즌은 대시보드 생성 및 감시, OFF 시즌은 기존 탭과 기록을 그대로 보존.
 const allSeasons=[...new Set(productRows.map(r=>r.season).filter(x=>SEASON_RE.test(x)&&seasonMap.get(x)===true))];
-const seasonTitles=allSeasons.flatMap(x=>[x,`${x}좋아요_현황`]);
+const seasonTitles=allSeasons.flatMap(x=>[x,`${x}_30분기록`]); // [수정20]
 const toCreate=seasonTitles.filter(x=>!byName.has(x));
 if(toCreate.length){const added=await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:toCreate.map(title=>({addSheet:{properties:{title}}}))}});for(const r of added.data.replies)byName.set(r.addSheet.properties.title,r.addSheet.properties.sheetId);}
 // 26FW의 기존 O:AZ는 이전 테스트 컬럼. 첫 실행에 별도 탭에 백업하고 O열만 새 용도로 전환.
@@ -1286,7 +1289,7 @@ for(const line of snapshotRows){
 }
 let latestUpdated=0;
 console.log(`[진단] 좋아요 최신 스냅샷 ${latestLikes.size}개 로드`);
-// 26FW는 품절 현황 전용. 좋아요 원본 기록은 별도 26FW좋아요_현황 탭에만 누적.
+// 26FW는 품절 현황 전용. 좋아요 원본 기록은 별도 26FW_30분기록 탭에만 누적.
 // 기존 26FW 행을 절대 삭제하거나 순서를 재배열하지 않는다. 상품번호 중복은 최초 행만 갱신한다.
 for(const season of allSeasons){
   const title=season;
@@ -1371,8 +1374,11 @@ return main;
 // =============== 단일 파일 실행 관리자 ===============
 // 예약 실행: 30분마다 품절/시청자 체크. 알림 발송은 KST 평일 업무시간만
 // 수동 실행: mode=both/viewer/stock (기본 both)
-// 최초 1회: 기존 시트1 탭의 sheetId와 6,307행을 그대로 유지하면서 이름만 변경.
-// 이름이 둘 다 존재하면 자동 병합/삭제하지 않고 중단하여 원본 데이터를 보호한다.
+// [수정20] 탭 이름 정리 (2026-12-09)
+//   'XXFW좋아요_현황' → 'XXFW_30분기록', '누적_구매조회' → '일별_판매조회'.
+//   옛 이름 탭이 있고 새 이름 탭이 없으면 이름만 바꿈 (sheetId·행·서식 그대로 유지).
+//   둘 다 있으면 자동 병합/삭제하지 않고 경고만 남김 (원본 기록 보호).
+//   26FW 기록 탭이 옛 이름으로도 새 이름으로도 없으면 중단 (원본 기록 보호).
 async function ensureViewerHistoryTab() {
   if (!process.env.VIEWER_SPREADSHEET_ID || !process.env.GOOGLE_SERVICE_ACCOUNT_JSON) return;
   const {google} = require('googleapis');
@@ -1382,15 +1388,19 @@ async function ensureViewerHistoryTab() {
   const spreadsheetId = process.env.VIEWER_SPREADSHEET_ID;
   const result = await sheets.spreadsheets.get({spreadsheetId,fields:'sheets(properties(sheetId,title))'});
   const tabs = result.data.sheets.map(x=>x.properties);
-  const oldTab = tabs.find(x=>x.title==='시트1');
-  const newTab = tabs.find(x=>x.title==='26FW좋아요_현황');
-  if (oldTab && newTab) throw new Error('시트1과 26FW좋아요_현황 탭이 모두 있습니다. 기록 보호를 위해 자동 변경하지 않습니다.');
-  if (oldTab) {
-    await sheets.spreadsheets.batchUpdate({spreadsheetId,requestBody:{requests:[{updateSheetProperties:{properties:{sheetId:oldTab.sheetId,title:'26FW좋아요_현황'},fields:'title'}}]}});
-    console.log('기존 시트1 → 26FW좋아요_현황 이름 변경 완료 (기존 기록/행/서식 보존)');
-  } else if (!newTab) {
-    throw new Error('시트1 또는 26FW좋아요_현황 탭이 없습니다. 원본 기록 보호를 위해 중단합니다.');
+  const titles = new Set(tabs.map(x=>x.title));
+  const requests = [];
+  for (const t of tabs) {
+    const m = OLD_SEASON_LOG_RE.exec(t.title);
+    const to = m ? seasonLogSheet(m[1]) : (t.title === OLD_SALES_SHEET ? SALES_SHEET : null);
+    if (!to) continue;
+    if (titles.has(to)) { console.warn(`[경고] '${t.title}' 탭과 '${to}' 탭이 모두 있어 이름을 바꾸지 않았어요. 옛 탭을 확인해 주세요.`); continue; }
+    requests.push({updateSheetProperties:{properties:{sheetId:t.sheetId,title:to},fields:'title'}});
+    titles.add(to);
+    console.log(`탭 이름 변경: '${t.title}' → '${to}' (기존 기록/행/서식 보존)`);
   }
+  if (requests.length) await sheets.spreadsheets.batchUpdate({spreadsheetId,requestBody:{requests}});
+  if (!titles.has(SHEET_NAME)) throw new Error(`'${SHEET_NAME}' 탭(옛 이름 26FW좋아요_현황)이 없습니다. 원본 기록 보호를 위해 중단합니다.`);
 }
 
 async function runIntegrated() {
