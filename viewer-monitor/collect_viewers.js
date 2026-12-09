@@ -101,8 +101,18 @@ const OLD_SEASON_LOG_RE = /^(\d{2}(?:SS|FW))좋아요_현황$/; // [수정20] �
 const LIKE_LOG_HEADER = ['상품번호', '상품명', '날짜', '시간', '보는 사람 수', '좋아요', '직전 대비 증감', '오늘 증가분',
   // [수정23] 2026-12-09: 민혁님 수집 항목 전부를 30분 줄에 같이 (I~AA열)
   '구분', '판매 상태', '누적 구매수', '누적 조회수', '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점',
-  '배송', '출고 예정', '도착 예정', '품절임박', '카테고리', '카테고리 코드', '카테고리 순위', '우리행사'];
-const LIKE_LOG_LAST_COL = 'AA'; // LIKE_LOG_HEADER 27칸
+  '배송', '출고 예정', '도착 예정', '품절임박', '카테고리', '카테고리 코드', '카테고리 순위', '우리행사',
+  // [수정26] 2026-12-09: 무신사 화면의 카테고리 단계(대 > 중 > 소)와 브랜드 (AB~AE열, 수집기 v1.3.0부터)
+  '대분류', '중분류', '소분류', '브랜드'];
+// 열 번호(1부터) → 열 글자 (27 → AA)
+function colLetter(n) { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
+const LIKE_LOG_LAST_COL = colLetter(LIKE_LOG_HEADER.length); // AE (31칸)
+// [수정26] 카테고리 단계·브랜드 4칸. 수집기 v1.3.0 전 데이터는 중분류만(기존 '카테고리' 값) 채움
+function catBrandCols(d) {
+  const c = (d && d.category) || {};
+  const v = (x) => (x === null || x === undefined ? '' : x);
+  return [v(c.d1Name), v(c.d2Name ?? c.name), v(c.d3Name), v(d && d.brand && d.brand.name)];
+}
 // [수정3] 리스팅 이탈 품절 알림(🚨/⚠️/↩️)을 상품등록 D열 감시와 맞춥니다.
 //   'on_only'  : 상품등록 D열 ON + 시즌설정 ON 인 상품만 알림 (권장, 기본값)
 //   'skip_off' : D열이 OFF인 상품만 빼고, 상품등록에 없는 상품은 계속 알림
@@ -357,6 +367,18 @@ async function ensureSheets(sheets, titles) {
   });
 }
 
+// [수정26] 탭 칸 수가 need보다 적으면 오른쪽에 칸 추가
+async function ensureColumns(sheets, title, need) {
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title,gridProperties(columnCount)))' });
+  const prop = (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === title);
+  const have = prop?.gridProperties?.columnCount || 0;
+  if (!prop || have >= need) return;
+  await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
+    { appendDimension: { sheetId: prop.sheetId, dimension: 'COLUMNS', length: need - have } },
+  ] } });
+  console.log(`   [안내] '${title}' 탭 칸을 ${need}칸으로 늘림`);
+}
+
 // [수정8] 안전한 덮어쓰기: "먼저 새 값을 쓰고 → 남는 아래쪽 줄만 지움"
 //   예전 방식(먼저 전부 지우고 → 새로 쓰기)은 쓰기 도중 에러가 나면 탭이 텅 비었습니다.
 //   이 방식은 중간에 실패해도 최소한 예전 값 또는 새 값이 남습니다.
@@ -483,12 +505,15 @@ async function ensureLogHeader(sheets, sheetName) {
   const first = (res.data.values || [])[0] || [];
   if (first.some((v) => String(v).trim())) {
     // [수정23] 기존 탭은 A~H 제목(사람이 고친 오타 포함)은 그대로 두고, I열부터 빈 제목만 채움
-    if (!String(first[8] || '').trim()) {
+    // [수정26] 뒤에 새로 생긴 칸(AB~AE 등)도 비어 있는 제목부터 채움
+    let from = 8;
+    while (from < need && String(first[from] || '').trim()) from++;
+    if (from < need) {
       await sheets.spreadsheets.values.update({
-        spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!I1`,
-        valueInputOption: 'RAW', requestBody: { values: [LIKE_LOG_HEADER.slice(8)] },
+        spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!${colLetter(from + 1)}1`,
+        valueInputOption: 'RAW', requestBody: { values: [LIKE_LOG_HEADER.slice(from)] },
       });
-      console.log(`   [안내] '${sheetName}' 탭 I~${LIKE_LOG_LAST_COL}열 제목 추가 (기존 줄은 그대로)`);
+      console.log(`   [안내] '${sheetName}' 탭 ${colLetter(from + 1)}~${LIKE_LOG_LAST_COL}열 제목 추가 (기존 줄은 그대로)`);
     }
     return;
   }
@@ -828,7 +853,7 @@ async function main() {
   const ext = (p) => {
     const st = detailOf(p.code);
     const kind = p.kind || '우리', isComp = kind === '경쟁';
-    if (!st) return [kind, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', promoNames(promos, p.code, p.season, promoAtNow, isComp)];
+    if (!st) return [kind, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', promoNames(promos, p.code, p.season, promoAtNow, isComp), '', '', '', ''];
     const d = st.detail, s = st.stat || {}, v = (x) => (x === null || x === undefined ? '' : x);
     const cat = d.category?.code;
     return [kind, v(d.goodsSaleType), v(s.purchaseTotal), v(s.pageViewTotal),
@@ -837,7 +862,8 @@ async function main() {
       v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), v(cat), cat && logRanks.has(cat) ? (logRanks.get(cat).get(String(p.code)) ?? '') : '',
-      promoNames(promos, p.code, p.season, promoAtNow, isComp)]; // [수정24] 우리행사
+      promoNames(promos, p.code, p.season, promoAtNow, isComp), // [수정24] 우리행사
+      ...catBrandCols(d)]; // [수정26] 대분류·중분류·소분류·브랜드
   };
   const toRow = (p) => [
     p.code, p.name, p.date, p.time, p.viewers,
@@ -915,8 +941,9 @@ const SALES_HEADER = [
   '카테고리', '카테고리 순위',
   '카테고리 코드', '우리행사', // [수정23]
   '구분', // [수정25] 우리/경쟁
+  '대분류', '중분류', '소분류', '브랜드', // [수정26]
 ];
-const SALES_LAST_COL = String.fromCharCode(64 + SALES_HEADER.length); // U
+const SALES_LAST_COL = colLetter(SALES_HEADER.length); // AB (28칸)
 
 function dailyDiff(cur, prev, hideZero) {
   if (cur === null || prev === null) return '';
@@ -1099,6 +1126,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
   };
 
   await ensureSheets(sheets, [SALES_SHEET]);
+  await ensureColumns(sheets, SALES_SHEET, SALES_HEADER.length); // [수정26] 26칸 넘어가므로 칸부터 늘림
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A1:${SALES_LAST_COL}`, valueRenderOption: 'UNFORMATTED_VALUE',
   });
@@ -1146,6 +1174,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
       v(d.category?.name), rankOf(f),
       v(d.category?.code), promoOf(f.code), // [수정24]
       kindOf(f.code), // [수정25]
+      ...catBrandCols(d), // [수정26]
     ];
     const at = todayRow.get(f.code);
     if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:${SALES_LAST_COL}${at}`, values: [row] });
