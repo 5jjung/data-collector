@@ -98,7 +98,11 @@ const SPREADSHEET_ID = process.env.VIEWER_SPREADSHEET_ID;
 const SHEET_NAME = '26FW_30분기록';   // 26FW 30분 기록 (옛 이름 26FW좋아요_현황, 그 전엔 시트1)
 const seasonLogSheet = (season) => `${season}_30분기록`; // 시즌별 누적 탭 이름 규칙
 const OLD_SEASON_LOG_RE = /^(\d{2}(?:SS|FW))좋아요_현황$/; // [수정20] 옛 이름 규칙
-const LIKE_LOG_HEADER = ['상품번호', '상품명', '날짜', '시간', '보는 사람 수', '좋아요', '직전 대비 증감', '오늘 증가분'];
+const LIKE_LOG_HEADER = ['상품번호', '상품명', '날짜', '시간', '보는 사람 수', '좋아요', '직전 대비 증감', '오늘 증가분',
+  // [수정23] 2026-12-09: 민혁님 수집 항목 전부를 30분 줄에 같이 (I~AA열)
+  '구분', '판매 상태', '누적 구매수', '누적 조회수', '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점',
+  '배송', '출고 예정', '도착 예정', '품절임박', '카테고리', '카테고리 코드', '카테고리 순위', '우리행사'];
+const LIKE_LOG_LAST_COL = 'AA'; // LIKE_LOG_HEADER 27칸
 // [수정3] 리스팅 이탈 품절 알림(🚨/⚠️/↩️)을 상품등록 D열 감시와 맞춥니다.
 //   'on_only'  : 상품등록 D열 ON + 시즌설정 ON 인 상품만 알림 (권장, 기본값)
 //   'skip_off' : D열이 OFF인 상품만 빼고, 상품등록에 없는 상품은 계속 알림
@@ -454,7 +458,7 @@ async function writeMissing(sheets, missingMap) {
 async function appendLog(sheets, rows, sheetName = SHEET_NAME) {
   await sheets.spreadsheets.values.append({
     spreadsheetId: SPREADSHEET_ID,
-    range: `'${sheetName}'!A:H`,
+    range: `'${sheetName}'!A:${LIKE_LOG_LAST_COL}`, // [수정23]
     valueInputOption: 'USER_ENTERED',
     insertDataOption: 'INSERT_ROWS',
     requestBody: { values: rows },
@@ -465,9 +469,19 @@ async function appendLog(sheets, rows, sheetName = SHEET_NAME) {
 // [수정4] 새 시즌 누적 탭(예: 27SS_30분기록)이 비어 있으면 1행에 제목만 넣음.
 //   이미 무언가 들어 있으면(26FW처럼) 아무것도 하지 않습니다.
 async function ensureLogHeader(sheets, sheetName) {
-  const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!A1:H1` });
+  const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!A1:${LIKE_LOG_LAST_COL}1` });
   const first = (res.data.values || [])[0] || [];
-  if (first.some((v) => String(v).trim())) return;
+  if (first.some((v) => String(v).trim())) {
+    // [수정23] 기존 탭은 A~H 제목(사람이 고친 오타 포함)은 그대로 두고, I열부터 빈 제목만 채움
+    if (!String(first[8] || '').trim()) {
+      await sheets.spreadsheets.values.update({
+        spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!I1`,
+        valueInputOption: 'RAW', requestBody: { values: [LIKE_LOG_HEADER.slice(8)] },
+      });
+      console.log(`   [안내] '${sheetName}' 탭 I~${LIKE_LOG_LAST_COL}열 제목 추가 (기존 줄은 그대로)`);
+    }
+    return;
+  }
   await sheets.spreadsheets.values.update({
     spreadsheetId: SPREADSHEET_ID, range: `'${sheetName}'!A1`,
     valueInputOption: 'RAW', requestBody: { values: [LIKE_LOG_HEADER] },
@@ -668,6 +682,12 @@ async function main() {
   const all = [];
   // [수정16] 무신사에 직접 묻지 않고 '브라우저_수집' 탭을 한 번 읽어 둡니다.
   const browserCache = await loadBrowserCache(sheets, SPREADSHEET_ID);
+  // [수정23] 상품등록 시즌 (브랜드 목록에 없는 상품의 30분 줄을 어느 시즌 탭에 넣을지)
+  const seasonOfCode = new Map();
+  try {
+    const reg = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: "'상품등록'!A2:B" })).data.values || [];
+    for (const r of reg) { const c = String(r[1] || '').trim(); if (/^\d{5,}$/.test(c) && !seasonOfCode.has(c)) seasonOfCode.set(c, String(r[0] || '').trim().toUpperCase()); }
+  } catch (e) { console.warn(`[경고] 상품등록 시즌 읽기 실패: ${e.message}`); }
 
   for (let i = 0; i < uniqueProducts.length; i++) {
     const { code, name, season } = uniqueProducts[i];
@@ -773,16 +793,45 @@ async function main() {
   // 모든 정상 수집 상품의 30분 단위 기록을 누적. 알림 기준 50명은 별도로 적용.
   const hot = all.filter((p) => typeof p.viewers === 'number' && p.viewers >= VIEWER_THRESHOLD);
   const loggable = all.filter((p) => p.like !== null || p.viewers !== null);
+  // [수정23] 30분 줄 I~AA: 크롬 수집(상세·누적) + 카테고리 순위. 크롬 값이 오래됐으면 빈칸.
+  const extCodes = new Set(all.map((p) => p.code));
+  const extras = []; // 브랜드 목록엔 없지만 크롬이 수집한 상품 (알림 OFF·품절 감시만 하는 상품 등)
+  for (const [code, c] of browserCache) {
+    if (extCodes.has(code) || !isFresh(c) || !c.stock?.detail) continue;
+    extras.push({ code, name: c.stock.detail.goodsNm || '', season: seasonOfCode.get(code) || VIEWER_SEASONS[0].season,
+      viewers: numOrNull(c.viewers), like: null, delta: null, todayDelta: null, date: stamp.date, time: stamp.time });
+  }
+  if (extras.length) {
+    const extraLikes = await fetchLikes(extras.map((p) => p.code));
+    for (const p of extras) p.like = extraLikes.has(p.code) ? extraLikes.get(p.code) : null;
+  }
+  const detailOf = (code) => { const c = browserCache.get(code); return c && isFresh(c) && c.stock?.detail ? c.stock : null; };
+  const rankCats = [...new Set([...all, ...extras].map((p) => detailOf(p.code)?.detail?.category?.code).filter(Boolean))];
+  let logRanks = new Map();
+  try { logRanks = rankCats.length ? await fetchCategoryRanks(rankCats) : new Map(); } catch (e) { console.warn(`[경고] 카테고리 순위 실패: ${e.message}`); }
+  const ext = (p) => {
+    const st = detailOf(p.code);
+    if (!st) return ['우리', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', ''];
+    const d = st.detail, s = st.stat || {}, v = (x) => (x === null || x === undefined ? '' : x);
+    const cat = d.category?.code;
+    return ['우리', v(d.goodsSaleType), v(s.purchaseTotal), v(s.pageViewTotal),
+      v(d.price?.normal), v(d.price?.sale), v(d.price?.discountRate), v(d.price?.final),
+      (d.labels || []).join('·'), v(d.review?.count), v(d.review?.score),
+      v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
+      d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
+      v(d.category?.name), v(cat), cat && logRanks.has(cat) ? (logRanks.get(cat).get(String(p.code)) ?? '') : '',
+      '']; // 우리행사: '우리행사' 탭 연결 후 채움
+  };
   const toRow = (p) => [
     p.code, p.name, p.date, p.time, p.viewers,
-    p.like ?? '', p.delta ?? '', p.todayDelta ?? '',
+    p.like ?? '', p.delta ?? '', p.todayDelta ?? '', ...ext(p),
   ];
-  const logRows = loggable.map(toRow);
+  const logRows = [...loggable, ...extras].map(toRow);
 
   // [수정4] 시즌별 탭에 나눠서 append (26FW 상품은 26FW_30분기록으로)
   if (logRows.length > 0) {
     for (const { season } of VIEWER_SEASONS) {
-      const rows = loggable.filter((p) => p.season === season).map(toRow);
+      const rows = [...loggable, ...extras].filter((p) => p.season === season).map(toRow);
       if (rows.length) await appendLog(sheets, rows, seasonLogSheet(season));
     }
   } else console.log('   -> 정상 수집된 좋아요/보는 사람 수가 없어 기록을 건너뜁니다.');
@@ -845,6 +894,7 @@ const SALES_HEADER = [
   '날짜', '상품번호', '상품명', '누적 구매수', '누적 조회수', '하루 판매', '하루 조회', '마지막 확인',
   '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점', '배송', '출고 예정', '도착 예정', '품절임박',
   '카테고리', '카테고리 순위',
+  '카테고리 코드', '우리행사', // [수정23]
 ];
 const SALES_LAST_COL = String.fromCharCode(64 + SALES_HEADER.length); // U
 
@@ -857,9 +907,12 @@ function dailyDiff(cur, prev, hideZero) {
 
 // [수정19] 세부 카테고리 실시간 랭킹 (전체 탭 199, TOP100) → Map(카테고리코드 → Map(상품번호 → 순위))
 //   랭킹 API는 서버에서도 열려 있어 크롬 없이 바로 부릅니다. 실패하면 그 카테고리만 빈칸.
+const categoryRankCache = new Map(); // [수정23] 한 실행에서 같은 카테고리는 한 번만 부름
 async function fetchCategoryRanks(codes) {
   const out = new Map();
   for (const code of codes) {
+    if (categoryRankCache.has(code)) { const c = categoryRankCache.get(code); if (c) out.set(code, c); continue; }
+    categoryRankCache.set(code, null);
     try {
       const url = 'https://api.musinsa.com/api2/hm/v5/pans/ranking/sections/199' +
         `?storeCode=musinsa&gf=A&ageBand=AGE_BAND_ALL&period=REALTIME&categoryCode=${encodeURIComponent(code)}`;
@@ -880,6 +933,7 @@ async function fetchCategoryRanks(codes) {
       };
       walk(await res.json());
       out.set(code, ranks);
+      categoryRankCache.set(code, ranks);
     } catch (e) {
       console.log(`   [경고] 카테고리 ${code} 랭킹 실패: ${e.message}`);
     }
@@ -965,6 +1019,7 @@ async function writeSalesDaily(sheets, products, cache, stamp) {
       v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), rankOf(f),
+      v(d.category?.code), '', // [수정23] 우리행사는 '우리행사' 탭 연결 후 채움
     ];
     const at = todayRow.get(f.code);
     if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:${SALES_LAST_COL}${at}`, values: [row] });
