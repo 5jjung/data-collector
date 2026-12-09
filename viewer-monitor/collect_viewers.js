@@ -890,8 +890,12 @@ async function fetchCategoryRanks(codes) {
 
 async function writeSalesDaily(sheets, products, cache, stamp) {
   const fresh = [];
-  for (const p of products) {
-    const c = cache.get(p.code);
+  // [수정22] 보는 사람 목록(products)에 없는 상품(알림 OFF·품절 감시만 하는 상품 등)도
+  //   크롬 수집 값이 있으면 모두 기록. 이름은 products → 상세 이름 순.
+  const nameOf = new Map(products.map((p) => [p.code, p.name]));
+  for (const code of new Set([...products.map((p) => p.code), ...cache.keys()])) {
+    const p = { code, name: nameOf.get(code) || '' };
+    const c = cache.get(code);
     const st = c && isFresh(c) && c.stock && typeof c.stock === 'object' ? c.stock : null;
     if (!st) continue;
     const s = st.stat || {};
