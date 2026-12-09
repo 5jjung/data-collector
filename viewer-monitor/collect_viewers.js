@@ -399,6 +399,143 @@ async function classifyMissing(page, code, cache) {
 }
 
 // ─────────────────────────────────────────────────────────
+// [수정44] 시즌별 수집원본 파일 (2026-12-09)
+//   공유 드라이브 무신사 > 수집원본 폴더에 '수집원본_26FW' 같은 파일을 자동으로 만들고
+//   30분기록·일별_판매조회를 그 파일에도 전부 쌓습니다. (본 시트는 보기용)
+//   처음 한 번은 본 시트에 있던 기록을 통째로 옮겨 적습니다. 실패해도 본 시트 기록·알림은 계속.
+// ─────────────────────────────────────────────────────────
+const RAW_FOLDER_ID = process.env.RAW_FOLDER_ID || '1HMvRVKFdoDP02HHCj8F7zlwuG-tqxt5j';
+const RAW_LOG_TAB = '30분기록';
+const RAW_SALES_TAB = '일별_판매조회';
+const rawFileName = (season) => `수집원본_${season}`;
+const rawIdCache = new Map();
+function getDrive() {
+  const credentials = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  const auth = new google.auth.GoogleAuth({ credentials, scopes: ['https://www.googleapis.com/auth/drive'] });
+  return google.drive({ version: 'v3', auth });
+}
+async function ensureColsIn(sheets, spreadsheetId, title, need) {
+  const meta = await sheets.spreadsheets.get({ spreadsheetId, fields: 'sheets(properties(sheetId,title,gridProperties(columnCount)))' });
+  const prop = (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === title);
+  if (!prop) {
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests: [
+      { addSheet: { properties: { title, gridProperties: { columnCount: need, frozenRowCount: 1 } } } },
+    ] } });
+    return;
+  }
+  const have = prop.gridProperties?.columnCount || 0;
+  if (have < need) {
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests: [
+      { appendDimension: { sheetId: prop.sheetId, dimension: 'COLUMNS', length: need - have } },
+    ] } });
+  }
+}
+async function getRawFileId(sheets, season) {
+  if (rawIdCache.has(season)) return rawIdCache.get(season);
+  const drive = getDrive();
+  const name = rawFileName(season);
+  const r = await drive.files.list({
+    q: `name = '${name}' and '${RAW_FOLDER_ID}' in parents and trashed = false and mimeType = 'application/vnd.google-apps.spreadsheet'`,
+    fields: 'files(id,name)', supportsAllDrives: true, includeItemsFromAllDrives: true,
+  });
+  let id = r.data.files?.[0]?.id;
+  if (!id) {
+    const c = await drive.files.create({
+      requestBody: { name, mimeType: 'application/vnd.google-apps.spreadsheet', parents: [RAW_FOLDER_ID] },
+      fields: 'id', supportsAllDrives: true,
+    });
+    id = c.data.id;
+    const meta = await sheets.spreadsheets.get({ spreadsheetId: id, fields: 'sheets(properties(sheetId,title))' });
+    const first = meta.data.sheets[0].properties.sheetId;
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId: id, requestBody: { requests: [
+      { updateSheetProperties: { properties: { sheetId: first, title: RAW_LOG_TAB, gridProperties: { frozenRowCount: 1 } }, fields: 'title,gridProperties.frozenRowCount' } },
+    ] } });
+    console.log(`   [수집원본] '${name}' 파일을 새로 만들었어요 (https://docs.google.com/spreadsheets/d/${id})`);
+  }
+  // 제목줄은 매번 최신으로 (칸이 늘어난 경우 대비)
+  await ensureColsIn(sheets, id, RAW_LOG_TAB, LIKE_LOG_HEADER.length);
+  await ensureColsIn(sheets, id, RAW_SALES_TAB, SALES_HEADER.length);
+  await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: id, requestBody: { valueInputOption: 'RAW', data: [
+    { range: `'${RAW_LOG_TAB}'!A1`, values: [LIKE_LOG_HEADER] },
+    { range: `'${RAW_SALES_TAB}'!A1`, values: [SALES_HEADER] },
+  ] } });
+  rawIdCache.set(season, id);
+  return id;
+}
+async function rawIsEmpty(sheets, id, tab) {
+  const r = await sheets.spreadsheets.values.get({ spreadsheetId: id, range: `'${tab}'!A2:A3` });
+  return !(r.data.values || []).length;
+}
+// 본 시트 탭 → 수집원본 탭으로 기존 기록 전체 복사 (수집원본이 비어 있을 때 한 번만)
+async function copyAllToRaw(sheets, fromTab, id, toTab, lastCol) {
+  const CHUNK = 3000;
+  let start = 2, total = 0;
+  for (;;) {
+    const r = await sheets.spreadsheets.values.get({
+      spreadsheetId: SPREADSHEET_ID, range: `'${fromTab}'!A${start}:${lastCol}${start + CHUNK - 1}`,
+      valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'FORMATTED_STRING',
+    });
+    const rows = r.data.values || [];
+    if (!rows.length) break;
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: id, range: `'${toTab}'!A:${lastCol}`, valueInputOption: 'USER_ENTERED',
+      insertDataOption: 'INSERT_ROWS', requestBody: { values: rows },
+    });
+    total += rows.length;
+    if (rows.length < CHUNK) break;
+    start += CHUNK;
+  }
+  console.log(`   [수집원본] '${fromTab}' 기존 기록 ${total}줄을 수집원본 '${toTab}'으로 옮겨 적음`);
+  return total;
+}
+// 30분기록: 이번 회차 줄을 시즌 수집원본에도 추가 (처음이면 본 시트 기록 전체 복사)
+async function mirrorLogToRaw(sheets, season, rows) {
+  try {
+    const id = await getRawFileId(sheets, season);
+    if (await rawIsEmpty(sheets, id, RAW_LOG_TAB)) {
+      await copyAllToRaw(sheets, seasonLogSheet(season), id, RAW_LOG_TAB, LIKE_LOG_LAST_COL); // 이번 회차 줄도 포함됨
+      return;
+    }
+    if (!rows.length) return;
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: id, range: `'${RAW_LOG_TAB}'!A:${LIKE_LOG_LAST_COL}`, valueInputOption: 'USER_ENTERED',
+      insertDataOption: 'INSERT_ROWS', requestBody: { values: rows },
+    });
+    console.log(`   [수집원본] ${rawFileName(season)} '${RAW_LOG_TAB}'에 ${rows.length}줄 추가`);
+  } catch (e) {
+    console.warn(`[경고] 수집원본(${season}) 30분기록 쓰기 실패 — 본 시트 기록은 정상: ${e.message}`);
+  }
+}
+// 일별_판매조회: 오늘 줄을 현재 시즌 수집원본에 같은 방식(날짜+상품번호 1줄, 덮어쓰기)으로
+async function mirrorSalesToRaw(sheets, season, rows, date) {
+  try {
+    if (!rows || !rows.length) return;
+    const id = await getRawFileId(sheets, season);
+    if (await rawIsEmpty(sheets, id, RAW_SALES_TAB)) {
+      await copyAllToRaw(sheets, SALES_SHEET, id, RAW_SALES_TAB, SALES_LAST_COL); // 오늘 줄 포함
+      return;
+    }
+    const r = await sheets.spreadsheets.values.get({ spreadsheetId: id, range: `'${RAW_SALES_TAB}'!A2:B`, valueRenderOption: 'FORMATTED_VALUE' });
+    const at = new Map();
+    (r.data.values || []).forEach((x, i) => { if (String(x[0] || '').trim() === date) at.set(String(x[1] || '').trim(), i + 2); });
+    const updates = [], appends = [];
+    for (const row of rows) {
+      const n = at.get(String(row[1]));
+      if (n) updates.push({ range: `'${RAW_SALES_TAB}'!A${n}:${SALES_LAST_COL}${n}`, values: [row] });
+      else appends.push(row);
+    }
+    if (updates.length) await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: id, requestBody: { valueInputOption: 'RAW', data: updates } });
+    if (appends.length) await sheets.spreadsheets.values.append({
+      spreadsheetId: id, range: `'${RAW_SALES_TAB}'!A:${SALES_LAST_COL}`, valueInputOption: 'RAW',
+      insertDataOption: 'INSERT_ROWS', requestBody: { values: appends },
+    });
+    console.log(`   [수집원본] ${rawFileName(season)} '${RAW_SALES_TAB}' 갱신 ${updates.length} · 추가 ${appends.length}`);
+  } catch (e) {
+    console.warn(`[경고] 수집원본(${season}) 일별_판매조회 쓰기 실패 — 본 시트 기록은 정상: ${e.message}`);
+  }
+}
+
+// ─────────────────────────────────────────────────────────
 // 구글시트 공통
 // ─────────────────────────────────────────────────────────
 function getSheets() {
@@ -998,6 +1135,7 @@ async function main() {
     for (const { season } of VIEWER_SEASONS) {
       const rows = [...loggable, ...extras].filter((p) => p.season === season).map(toRow);
       if (rows.length) await appendLog(sheets, rows, seasonLogSheet(season));
+      if (rows.length) await mirrorLogToRaw(sheets, season, rows); // [수정44]
     }
   } else console.log('   -> 정상 수집된 좋아요/보는 사람 수가 없어 기록을 건너뜁니다.');
   console.log(`[진단] 좋아요 수집 ${all.filter(p => p.like !== null).length}개 / 기록 신규 ${logRows.length}행`);
@@ -1019,7 +1157,8 @@ async function main() {
   const seasonOfAll = new Map([...all, ...extras].map((p) => [p.code, p.season]));
   const kindOfCode = (code) => (competitors.has(code) && !extCodes.has(code) ? KIND_COMP : KIND_OURS); // [수정25]
   try { const daySales = await writeSalesDaily(sheets, [...all, ...extras], browserCache /* [수정43] 알림 OFF·타사 상품 좋아요도 */, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === KIND_COMP), kindOfCode);
-    for (const [code, v] of daySales || []) if (alertInfo.has(code)) alertInfo.get(code).day = v; }
+    for (const [code, v] of daySales || []) if (alertInfo.has(code)) alertInfo.get(code).day = v;
+    await mirrorSalesToRaw(sheets, VIEWER_SEASONS[0].season, daySales.rows, stamp.date); } // [수정44]
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
   // [수정29] 무신사 행사 딱지 시작·종료 시각 → '우리행사' 탭
   try {
@@ -1503,6 +1642,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
   const updates = [];
   const appends = [];
   const daySales = new Map(); // [수정41]
+  daySales.rows = []; // [수정44] 수집원본에 같이 쓸 오늘 줄
   for (const f of fresh) {
     const pv = prev.get(f.code);
     const d = f.d;
@@ -1523,6 +1663,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
       ...dailyAgg(todayData.get(f.code), f), // [수정39]
     ];
     daySales.set(String(f.code), row[5]);
+    daySales.rows.push(row);
     const at = todayRow.get(f.code);
     if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:${SALES_LAST_COL}${at}`, values: [row] });
     else appends.push(row);
