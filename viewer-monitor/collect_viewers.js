@@ -1061,7 +1061,24 @@ async function ensureSeasonDropdowns(sheets) {
     const requests = [[COMP_SHEET, 1], [PROMO_SHEET, 3]]
       .filter(([t]) => idOf(t) !== undefined)
       .map(([t, c]) => ({ setDataValidation: { range: { sheetId: idOf(t), startRowIndex: 1, endRowIndex: 1000, startColumnIndex: c, endColumnIndex: c + 1 }, rule } }));
-    if (requests.length && idOf('시즌설정') !== undefined) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests } });
+    if (idOf('시즌설정') === undefined) requests.length = 0;
+    // [수정32] 사람이 채우는 칸만 제목에 색칠: 주황=꼭 채움, 연노랑=필요할 때만. 제목 셀에 메모로 설명.
+    const MUST = { red: 0.976, green: 0.796, blue: 0.612 }, OPT = { red: 1, green: 0.949, blue: 0.8 };
+    const guide = {
+      [COMP_SHEET]: [['꼭', '경쟁 상품의 무신사 상품번호 (주소 끝 숫자)'], ['꼭', '이 상품을 볼 시즌 (드롭다운)'], ['선택', '비워도 됨'], ['선택', '비우면 무신사 상품명으로 기록'],
+        ['선택', '같이 비교할 우리 상품번호 (쉼표로 여러 개)'], ['선택', '이 날짜부터 수집 (비우면 바로)'], ['선택', '이 날짜까지 수집 (비우면 계속)'], ['선택', 'OFF면 수집 멈춤 (비우면 ON)'], ['선택', '보는 이유 (드롭다운)'], ['선택', '자유 메모']],
+      [PROMO_SHEET]: [['꼭', '행사 이름'], ['꼭', '시작 (예: 2026-12-10 10:00)'], ['선택', '끝 (날짜만 쓰면 그날 끝까지, 비우면 계속)'], ['선택', '시즌 (드롭다운, 대상 상품코드가 없을 때 이 시즌 전체)'],
+        ['선택', '대상 상품번호 (쉼표로 여러 개, 비우면 시즌 전체)'], ['선택', '행사 내용'], ['선택', "자유 메모. '자동: 무신사 딱지'로 시작하는 줄은 코드가 자동으로 쓰는 줄"]],
+    };
+    for (const [t, cols] of Object.entries(guide)) {
+      const sid = idOf(t);
+      if (sid === undefined) continue;
+      cols.forEach(([kind, note], c) => requests.push({ updateCells: {
+        range: { sheetId: sid, startRowIndex: 0, endRowIndex: 1, startColumnIndex: c, endColumnIndex: c + 1 },
+        rows: [{ values: [{ note: `${kind === '꼭' ? '[꼭 채우기]' : '[필요할 때만]'} ${note}`, userEnteredFormat: { backgroundColor: kind === '꼭' ? MUST : OPT, textFormat: { bold: true } } }] }],
+        fields: 'note,userEnteredFormat.backgroundColor,userEnteredFormat.textFormat.bold' } }));
+    }
+    if (requests.length) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests } });
   } catch (e) { console.warn(`[경고] 시즌 드롭다운 설정 실패: ${e.message}`); }
 }
 // [수정29] 무신사 행사 딱지(결산 빅세일 등)가 붙은 시각·사라진 시각을 '우리행사' 탭에 자동 기록.
