@@ -701,6 +701,7 @@ async function main() {
   // [수정24] 우리행사
   const promos = await readPromos(sheets);
   const promoAtNow = currentTime().getTime();
+  const competitors = await readCompetitors(sheets); // [수정25]
 
   for (let i = 0; i < uniqueProducts.length; i++) {
     const { code, name, season } = uniqueProducts[i];
@@ -811,7 +812,9 @@ async function main() {
   const extras = []; // 브랜드 목록엔 없지만 크롬이 수집한 상품 (알림 OFF·품절 감시만 하는 상품 등)
   for (const [code, c] of browserCache) {
     if (extCodes.has(code) || !isFresh(c) || !c.stock?.detail) continue;
-    extras.push({ code, name: c.stock.detail.goodsNm || '', season: seasonOfCode.get(code) || VIEWER_SEASONS[0].season,
+    const comp = competitors.get(code); // [수정25]
+    extras.push({ code, name: (comp && comp.name) || c.stock.detail.goodsNm || '', kind: comp ? '경쟁' : '우리',
+      season: (comp && comp.season) || seasonOfCode.get(code) || VIEWER_SEASONS[0].season,
       viewers: numOrNull(c.viewers), like: null, delta: null, todayDelta: null, date: stamp.date, time: stamp.time });
   }
   if (extras.length) {
@@ -824,16 +827,17 @@ async function main() {
   try { logRanks = rankCats.length ? await fetchCategoryRanks(rankCats) : new Map(); } catch (e) { console.warn(`[경고] 카테고리 순위 실패: ${e.message}`); }
   const ext = (p) => {
     const st = detailOf(p.code);
-    if (!st) return ['우리', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', promoNames(promos, p.code, p.season, promoAtNow)];
+    const kind = p.kind || '우리', isComp = kind === '경쟁';
+    if (!st) return [kind, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', promoNames(promos, p.code, p.season, promoAtNow, isComp)];
     const d = st.detail, s = st.stat || {}, v = (x) => (x === null || x === undefined ? '' : x);
     const cat = d.category?.code;
-    return ['우리', v(d.goodsSaleType), v(s.purchaseTotal), v(s.pageViewTotal),
+    return [kind, v(d.goodsSaleType), v(s.purchaseTotal), v(s.pageViewTotal),
       v(d.price?.normal), v(d.price?.sale), v(d.price?.discountRate), v(d.price?.final),
       (d.labels || []).join('·'), v(d.review?.count), v(d.review?.score),
       v(d.delivery?.type), v(d.delivery?.release), v(d.delivery?.arrival),
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), v(cat), cat && logRanks.has(cat) ? (logRanks.get(cat).get(String(p.code)) ?? '') : '',
-      promoNames(promos, p.code, p.season, promoAtNow)]; // [수정24] 우리행사
+      promoNames(promos, p.code, p.season, promoAtNow, isComp)]; // [수정24] 우리행사
   };
   const toRow = (p) => [
     p.code, p.name, p.date, p.time, p.viewers,
@@ -865,7 +869,8 @@ async function main() {
   await writeMissing(sheets, missingMap);
   // [수정17] 누적 구매수·누적 조회수 하루 기록 (실패해도 아래 알림은 계속)
   const seasonOfAll = new Map([...all, ...extras].map((p) => [p.code, p.season]));
-  try { await writeSalesDaily(sheets, all, browserCache, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow)); }
+  const kindOfCode = (code) => (competitors.has(code) && !extCodes.has(code) ? '경쟁' : '우리'); // [수정25]
+  try { await writeSalesDaily(sheets, all, browserCache, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === '경쟁'), kindOfCode); }
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
 
   // 보는인원은 기준 미달이지만 좋아요가 확 붙은 상품
@@ -909,6 +914,7 @@ const SALES_HEADER = [
   '정가', '판매가', '할인율', '최종가', '딱지', '리뷰수', '평점', '배송', '출고 예정', '도착 예정', '품절임박',
   '카테고리', '카테고리 순위',
   '카테고리 코드', '우리행사', // [수정23]
+  '구분', // [수정25] 우리/경쟁
 ];
 const SALES_LAST_COL = String.fromCharCode(64 + SALES_HEADER.length); // U
 
@@ -1000,12 +1006,68 @@ async function readPromos(sheets) {
     return [];
   }
 }
-function promoNames(promos, code, season, atMs) {
+function promoNames(promos, code, season, atMs, isComp = false) {
+  // 경쟁 상품은 대상 상품코드에 직접 적힌 행사만 (시즌 전체 행사는 우리 상품에만)
   return promos.filter((p) => (p.start === null || p.start <= atMs) && (p.end === null || atMs <= p.end)
-    && (p.codes ? p.codes.has(String(code)) : (!p.season || p.season === season))).map((p) => p.name).join('·');
+    && (p.codes ? p.codes.has(String(code)) : (!isComp && (!p.season || p.season === season)))).map((p) => p.name).join('·');
 }
 
-async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '') {
+// ─────────────────────────────────────────────────────────
+// [수정25] '경쟁상품' 탭 (2026-12-09): 상품코드를 적으면 크롬 수집기가 같이 가져가고(Apps Script doGet),
+//   30분 기록(구분=경쟁)·일별 기록에 쌓음. 슬랙·품절 현황(시즌 탭)에는 안 들어감.
+//   수집 칸: OFF면 안 모음, 비워 두거나 ON이면 모음. 시작일·종료일이 있으면 그 기간만.
+// ─────────────────────────────────────────────────────────
+const COMP_SHEET = '경쟁상품';
+const COMP_HEADER = ['상품코드', '시즌', '브랜드', '상품명', '비교할 우리 상품코드', '시작일', '종료일', '수집', '보는 이유', '메모'];
+const COMP_REASONS = ['카테고리 경쟁', '가격 경쟁', '디자인 유사', '브랜드 벤치마크', '기타'];
+async function readCompetitors(sheets) {
+  const out = new Map();
+  try {
+    await ensureSheets(sheets, [COMP_SHEET]);
+    const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_SHEET}'!A1:J`, valueRenderOption: 'UNFORMATTED_VALUE' });
+    const rows = res.data.values || [];
+    if (!rows.length || !rows[0].some((v) => String(v).trim())) {
+      await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_SHEET}'!A1`, valueInputOption: 'RAW', requestBody: { values: [COMP_HEADER] } });
+      // 수집 칸 ON/OFF, 보는 이유 드롭다운, 날짜 칸 날짜 형식
+      const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title))' });
+      const sid = (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === COMP_SHEET)?.sheetId;
+      if (sid !== undefined) {
+        const range = (c) => ({ sheetId: sid, startRowIndex: 1, endRowIndex: 1000, startColumnIndex: c, endColumnIndex: c + 1 });
+        await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
+          { setDataValidation: { range: range(7), rule: { condition: { type: 'ONE_OF_LIST', values: [{ userEnteredValue: 'ON' }, { userEnteredValue: 'OFF' }] }, showCustomUi: true, strict: false } } },
+          { setDataValidation: { range: range(8), rule: { condition: { type: 'ONE_OF_LIST', values: COMP_REASONS.map((v) => ({ userEnteredValue: v })) }, showCustomUi: true, strict: false } } },
+          { repeatCell: { range: { ...range(5), endColumnIndex: 7 }, cell: { userEnteredFormat: { numberFormat: { type: 'DATE', pattern: 'yyyy-mm-dd' } } }, fields: 'userEnteredFormat.numberFormat' } },
+          { repeatCell: { range: { sheetId: sid, startRowIndex: 0, endRowIndex: 1 }, cell: { userEnteredFormat: { textFormat: { bold: true } } }, fields: 'userEnteredFormat.textFormat.bold' } },
+          { updateSheetProperties: { properties: { sheetId: sid, gridProperties: { frozenRowCount: 1 } }, fields: 'gridProperties.frozenRowCount' } },
+        ] } });
+      }
+      console.log(`   [안내] '${COMP_SHEET}' 탭 만듦 (제목·드롭다운)`);
+      return out;
+    }
+    const day = (v, isEnd) => {
+      if (typeof v === 'number') return Math.round((v - 25569) * 86400000) - 9 * 3600000 + (isEnd ? 86400000 - 1 : 0);
+      const t = String(v || '').trim();
+      if (!t) return null;
+      const ms = Date.parse(t.replace(/[./]/g, '-').slice(0, 10) + 'T00:00:00+09:00');
+      return Number.isFinite(ms) ? ms + (isEnd ? 86400000 - 1 : 0) : null;
+    };
+    const nowMs = currentTime().getTime();
+    for (const r of rows.slice(1)) {
+      const code = String(r[0] ?? '').trim();
+      if (!/^\d{5,}$/.test(code)) continue;
+      if (r[7] === false || /^(false|off|n|no|아니오|x)$/i.test(String(r[7] ?? '').trim())) continue;
+      const st = day(r[5], false), en = day(r[6], true);
+      if ((st !== null && nowMs < st) || (en !== null && nowMs > en)) continue;
+      out.set(code, { season: String(r[1] || '').trim().toUpperCase(), brand: String(r[2] || '').trim(), name: String(r[3] || '').trim() });
+    }
+    console.log(`[진단] 경쟁상품 수집 대상 ${out.size}개`);
+  } catch (e) {
+    console.warn(`[경고] '${COMP_SHEET}' 읽기 실패: ${e.message}`);
+  }
+  return out;
+}
+
+async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '', kindOf = () => '우리') {
   const fresh = [];
   // [수정22] 보는 사람 목록(products)에 없는 상품(알림 OFF·품절 감시만 하는 상품 등)도
   //   크롬 수집 값이 있으면 모두 기록. 이름은 products → 상세 이름 순.
@@ -1083,6 +1145,7 @@ async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '
       d.soonOutOfStock === undefined ? '' : (d.soonOutOfStock ? 'Y' : ''),
       v(d.category?.name), rankOf(f),
       v(d.category?.code), promoOf(f.code), // [수정24]
+      kindOf(f.code), // [수정25]
     ];
     const at = todayRow.get(f.code);
     if (at) updates.push({ range: `'${SALES_SHEET}'!A${at}:${SALES_LAST_COL}${at}`, values: [row] });
