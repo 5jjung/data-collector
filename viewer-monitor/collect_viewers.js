@@ -1179,7 +1179,8 @@ await ensureHeader(NAMES.history,['시각','시즌','종류','상품번호','상
 // 옵션별 체크는 기본 TRUE로 초기화하고, 사용자가 해제하면 이후 자동 실행에서 유지한다.
 let optionHeaders=(await read(`'${NAMES.registry}'!F1:ZZ1`))[0]||[];
 const optionColumn=new Map(optionHeaders.map((v,i)=>[String(v),OPTION_START+i]).filter(x=>x[0]));
-const candidate=productRows.filter(r=>r.goodsNo&&r.enabled&&seasonMap.get(r.season)===true); // 감시 OFF 대량 이관 상품은 API 조회하지 않음
+// [수정21] D열(감시 ON/OFF)은 이제 '슬랙 알림 ON/OFF'만 뜻함 (2026-12-09). 시즌 ON 상품은 D열과 상관없이 모두 조회·기록.
+const candidate=productRows.filter(r=>r.goodsNo&&seasonMap.get(r.season)===true);
 console.log('[진단] 시즌설정 26FW:', JSON.stringify({value:seasonMap.get('26FW'),raw:seasonRows.find(r=>String(r[0]).trim()==='26FW')}));
 console.log('[진단] 상품등록:', JSON.stringify({total:productRows.length, validNumbers:productRows.filter(r=>r.goodsNo).length, checked:productRows.filter(r=>r.enabled).length, checked26FW:productRows.filter(r=>r.enabled&&r.season==='26FW').length, candidates:candidate.length}));
 console.log('[진단] 6885281:', JSON.stringify(productRows.find(r=>r.goodsNo==='6885281')||{message:'상품등록에서 번호를 찾지 못함'}));
@@ -1237,7 +1238,9 @@ for(let i=0;i<checkboxRequests.length;i+=100)await sheets.spreadsheets.batchUpda
 for(let i=0;i<optionCellWrites.length;i+=100)await sheets.spreadsheets.values.batchUpdate({spreadsheetId:ID,requestBody:{valueInputOption:'RAW',data:optionCellWrites.slice(i,i+100)}});
 // 시즌 OFF 또는 상품 OFF면 감시 중단. 사이즈는 실제 옵션 중 체크된 항목만 감시.
 for(const r of productRows){const cur=fetched.get(r.goodsNo);r.w={only:[],skip:[]};if(cur&&!cur.error){for(const opt of Object.keys(cur.sizes||{})){const idx=optionColumn.get(opt);const v=r.raw[idx];if(v===false||String(v).toUpperCase()==='FALSE')r.w.skip.push(opt.toLowerCase());else r.w.only.push(opt.toLowerCase());}if(Object.keys(cur.sizes||{}).length&&!r.w.only.length)r.w.only=['__NO_OPTIONS_SELECTED__'];}}
-const grouped=new Map();for(const r of productRows){if(r.goodsNo&&r.enabled&&seasonMap.get(r.season)===true){if(!grouped.has(r.goodsNo))grouped.set(r.goodsNo,[]);grouped.get(r.goodsNo).push(r);}}
+// [수정21] grouped = 시즌 ON 상품 전체 (조회·상태저장·기록 대상). alertOn = 그중 D열 ON (슬랙 알림 대상).
+const grouped=new Map();for(const r of productRows){if(r.goodsNo&&seasonMap.get(r.season)===true){if(!grouped.has(r.goodsNo))grouped.set(r.goodsNo,[]);grouped.get(r.goodsNo).push(r);}}
+const alertOn=new Set([...grouped].filter(([g,group])=>group.some(r=>r.enabled)).map(([g])=>g)); // [수정21]
 const alerts=[],reminders=[],urgents=[],urgentGoods=[],logs=[],seasonLogs=new Map();
 // 대기알림 읽기: t=처음 쌓인 시각, g=상품번호, line=보낼 문장
 let pending=(await read(`'${NAMES.pending}'!A2:C`)).filter(r=>r[1]&&r[2]).map(r=>({t:String(r[0]||stamp),g:String(r[1]),line:String(r[2])}));
@@ -1251,8 +1254,8 @@ const nextState=new Map(state);
 // ─────────────────────────────────────────────────────────
 {
   const keep=[],dropped=[];
-  for(const p of pending)(grouped.has(p.g)?keep:dropped).push(p);
-  for(const p of dropped)logs.push([stamp,'대기알림 취소(감시 OFF)',p.g,p.line.slice(0,300),url(p.g)]);
+  for(const p of pending)(alertOn.has(p.g)?keep:dropped).push(p); // [수정21] 알림 OFF 상품도 큐에서 뺌
+  for(const p of dropped)logs.push([stamp,'대기알림 취소(알림 OFF)',p.g,p.line.slice(0,300),url(p.g)]);
   if(dropped.length)console.log(`[대기알림] 감시 OFF/시즌 OFF 상품 ${dropped.length}건을 발송 대기열에서 제외: ${[...new Set(dropped.map(p=>p.g))].join(', ')}`);
   pending=keep;
 }
@@ -1264,6 +1267,7 @@ for(const [g,v] of state){
 }
 for(const [g,group] of grouped){const stored=state.get(g)||{};const cur=fetched.get(g)||await getProduct(g,stored.cache);if(cur.error){console.warn(`상품 ${g} 조회 실패: ${cur.error}`);for(const r of group)r.out=[stored.old?.name||'',`❓ 확인 실패 (${cur.error})`,'','','','',stamp];continue;}
 const old=stored.old;
+const notify=alertOn.has(g); // [수정21] false면 변동은 기록만 하고 슬랙·대기알림·재알림·15시 점검은 안 함
 const resumed=!!old?.pausedAt; // [수정9] OFF였다가 이번에 다시 ON 된 상품인가?
 if(resumed){console.log(`[감시 재개] ${g}: 꺼져 있던 동안의 변화는 알리지 않고 지금 상태를 새 기준으로 저장`);logs.push([stamp,'감시 재개(기준 재설정)',old.name||g,'OFF 기간 변화는 알림 생략',url(g)]);}
 // 단발성 404는 삭제로 확정하지 않는다. 2회 연속 404일 때만 확정.
@@ -1271,10 +1275,11 @@ if(cur.status==='GONE'&&old?.status!=='GONE'&&(old?.goneCount||0)<1){const pendi
 const merged={name:cur.status==='GONE'&&old?old.name:(cur.name||group[0].enteredName||g),status:cur.status,sizes:(cur.status==='GONE'&&old?old.sizes:cur.sizes)||{},issueSince:resumed?null:(old?.issueSince||null),lastAlert:resumed?null:(old?.lastAlert||null),goneCount:cur.status==='GONE'?(old?.goneCount||0)+1:0,lastUrgentDate:old?.lastUrgentDate||null};const watch={only:[],skip:[]}; // All monitored rows contribute; each row retains its own filtering.
 const issues=group.map(r=>issue(merged,r.w,STOCK_CONFIG.sizeRemind)).filter(Boolean);const hasIssue=issues.length>0;if(!hasIssue){merged.issueSince=null;merged.lastAlert=null;}else if(!merged.issueSince)merged.issueSince=now.getTime();
 const messages=(old&&!resumed)?[...new Set(group.flatMap(r=>diff(old,merged,r.w,STOCK_CONFIG.restockAlert)))]:[];const who=ownerMentions();const line=(message)=>`• <${url(g)}|${esc(merged.name)}> — ${message}${who?' '+who:''}`;
-if(messages.length){const message=messages.join(' · ');const item=line(message);if(changeOpen){alerts.push(item);if(hasIssue)merged.lastAlert=now.getTime();}else{pending.push({t:stamp,g,line:`• [${stamp.slice(5)}] ${item.slice(2)}`});/* [수정7] 월요일에 받아도 언제 일인지 알도록 날짜 포함 */}logs.push([stamp,changeOpen?'변동':'변동(시간 외)',merged.name,message,url(g)]);for(const r of group){if(!seasonLogs.has(r.season))seasonLogs.set(r.season,[]);seasonLogs.get(r.season).push([stamp,changeOpen?'변동':'변동(시간 외)',g,merged.name,message,url(g),'']);}}
-if(hasIssue&&remindOpen&&(!merged.lastAlert||now.getTime()-merged.lastAlert>=remindMs)&&!(changeOpen&&pending.some(p=>p.g===g))){const hours=Math.floor((now.getTime()-merged.issueSince)/3600000);const msg=[...new Set(issues)].join(' · ')+(hours>=1?` (${hours}시간째 미해결)`:'');reminders.push(line(msg));logs.push([stamp,'재알림',merged.name,msg,url(g)]);for(const r of group){if(!seasonLogs.has(r.season))seasonLogs.set(r.season,[]);seasonLogs.get(r.season).push([stamp,'재알림',g,merged.name,msg,url(g),'']);}merged.lastAlert=now.getTime();}
+if(messages.length&&!notify){const message=messages.join(' · ');logs.push([stamp,'변동(알림 OFF)',merged.name,message,url(g)]);for(const r of group){if(!seasonLogs.has(r.season))seasonLogs.set(r.season,[]);seasonLogs.get(r.season).push([stamp,'변동(알림 OFF)',g,merged.name,message,url(g),'']);}}
+else if(messages.length){const message=messages.join(' · ');const item=line(message);if(changeOpen){alerts.push(item);if(hasIssue)merged.lastAlert=now.getTime();}else{pending.push({t:stamp,g,line:`• [${stamp.slice(5)}] ${item.slice(2)}`});/* [수정7] 월요일에 받아도 언제 일인지 알도록 날짜 포함 */}logs.push([stamp,changeOpen?'변동':'변동(시간 외)',merged.name,message,url(g)]);for(const r of group){if(!seasonLogs.has(r.season))seasonLogs.set(r.season,[]);seasonLogs.get(r.season).push([stamp,changeOpen?'변동':'변동(시간 외)',g,merged.name,message,url(g),'']);}}
+if(notify&&hasIssue&&remindOpen&&(!merged.lastAlert||now.getTime()-merged.lastAlert>=remindMs)&&!(changeOpen&&pending.some(p=>p.g===g))){const hours=Math.floor((now.getTime()-merged.issueSince)/3600000);const msg=[...new Set(issues)].join(' · ')+(hours>=1?` (${hours}시간째 미해결)`:'');reminders.push(line(msg));logs.push([stamp,'재알림',merged.name,msg,url(g)]);for(const r of group){if(!seasonLogs.has(r.season))seasonLogs.set(r.season,[]);seasonLogs.get(r.season).push([stamp,'재알림',g,merged.name,msg,url(g),'']);}merged.lastAlert=now.getTime();}
 // 15:00 KST 최종 점검: 감시 ON + 시즌 ON + 미해결 상태만, 상품별 하루 한 번.
-if(urgentOpen&&hasIssue&&merged.lastUrgentDate!==kst.date){
+if(notify&&urgentOpen&&hasIssue&&merged.lastUrgentDate!==kst.date){
   const summary=[...new Set(issues)].join(' · ');
   urgents.push(line(`🚨 *15시 MD 최종 확인 필요* — ${summary}`));
   urgentGoods.push(g);
@@ -1302,19 +1307,19 @@ for(const season of allSeasons){
   for(const goodsNo of codes){
     const r=registered.get(goodsNo);
     const cur=nextState.get(goodsNo)?.old||fetched.get(goodsNo);
-    const isActive=!!r&&seasonMap.get(season)===true&&r.enabled;
+    const isActive=!!r&&seasonMap.get(season)===true; // [수정21] 시즌 ON이면 D열과 상관없이 지금 값으로 갱신
     const keys=cur&&r?Object.keys(cur.sizes||{}).filter(k=>watched(r.w,k)):[];
     const sold=cur&&cur.status!=='GONE'?keys.filter(k=>!cur.sizes[k]):[];
     const available=cur&&cur.status!=='GONE'?keys.filter(k=>cur.sizes[k]):[];
     const prior=previousIndex.has(goodsNo)?previous[previousIndex.get(goodsNo)]:[];
-    const status=!r?'미등록 (기존 데이터)':!seasonMap.get(season)?'⏸ 시즌 OFF':!r.enabled?'⏸ 감시 OFF':!cur||cur.error?'대기 / 조회 실패':cur.status==='SALE'&&sold.length?'사이즈 품절':ko[cur.status]||cur.status;
+    const status=!r?'미등록 (기존 데이터)':!seasonMap.get(season)?'⏸ 시즌 OFF':!cur||cur.error?'대기 / 조회 실패':(cur.status==='SALE'&&sold.length?'사이즈 품절':ko[cur.status]||cur.status)+(r.enabled?'':' (알림 OFF)');
     // [수정10] 감시 ON이고 이번에 조회 성공한 상품은 "지금 값"을 그대로 씁니다. (비어 있어도!)
     //   예전 코드는 값이 비면 이전 값(prior)으로 채워서, 재입고되어 품절 옵션이 없어져도
     //   E열 '품절 옵션'과 G열 '문제 발생 시각'이 옛날 값으로 계속 남아 있었습니다.
     //   감시 OFF/조회 실패 상품은 예전처럼 마지막으로 알던 값을 유지합니다.
     const fresh=isActive&&!!cur&&!cur.error;
     const keepOr=(nowVal,priorVal)=>fresh?nowVal:(nowVal||priorVal||'');
-    const v=[goodsNo,cur?.name||r?.enteredName||prior[1]||'',isActive?'ON':'OFF',status,keepOr(sold.join(', '),prior[4]),keepOr(available.join(', '),prior[5]),keepOr(cur?.issueSince?fmt(new Date(cur.issueSince)):'',prior[6]),keepOr(cur?.lastAlert?fmt(new Date(cur.lastAlert)):'',prior[7]),isActive?stamp:prior[8]||'',...(function(){const l=latestLikes.get(goodsNo);if(!l)return [prior[9]??'',prior[10]??'',prior[11]??'',prior[12]??'',prior[13]??''];latestUpdated++;return [l[4]??prior[9]??'',l[5]??prior[10]??'',l[6]??prior[11]??'',l[8]??prior[12]??'',l[9]??prior[13]??''];})(),(function(){const l=latestLikes.get(goodsNo);return l?(String(l[2]||'')+' '+String(l[3]||'')).trim():prior[14]??'';})()];
+    const v=[goodsNo,cur?.name||r?.enteredName||prior[1]||'',(isActive&&r.enabled)?'ON':'OFF',status,keepOr(sold.join(', '),prior[4]),keepOr(available.join(', '),prior[5]),keepOr(cur?.issueSince?fmt(new Date(cur.issueSince)):'',prior[6]),keepOr(cur?.lastAlert?fmt(new Date(cur.lastAlert)):'',prior[7]),isActive?stamp:prior[8]||'',...(function(){const l=latestLikes.get(goodsNo);if(!l)return [prior[9]??'',prior[10]??'',prior[11]??'',prior[12]??'',prior[13]??''];latestUpdated++;return [l[4]??prior[9]??'',l[5]??prior[10]??'',l[6]??prior[11]??'',l[8]??prior[12]??'',l[9]??prior[13]??''];})(),(function(){const l=latestLikes.get(goodsNo);return l?(String(l[2]||'')+' '+String(l[3]||'')).trim():prior[14]??'';})()];
     if(previousIndex.has(goodsNo))updates.push({row:previousIndex.get(goodsNo)+2,v});
     else {const row=previous.length+2;previousIndex.set(goodsNo,previous.length);previous.push(v);updates.push({row,v});}
   }
