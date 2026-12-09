@@ -1259,7 +1259,8 @@ async function getProduct(g){
   const s=c.stock;
   if(!s)return {error:'크롬 수집에 품절 데이터 없음'};
   if(s.error)return {error:`크롬 수집 실패: ${s.error}`};
-  if(s.gone||!s.detail)return {name:g,status:'GONE',sizes:{},cache:null}; // 상품 페이지 404 = 삭제됨
+  if(s.gone)return {name:g,status:'GONE',sizes:{},cache:null}; // 상품 페이지 404 = 삭제됨
+  if(!s.detail)return {error:'크롬 수집 형식이 다름 (detail 없음 — 다른 수집 스크립트 의심)'}; // [수정27] 삭제로 오판 금지
   const d=s.detail;
   let status=d.goodsSaleType||'UNKNOWN';
   if(status==='SALE'&&d.isOutOfStock)status='SOLDOUT';                  // 판매중인데 전체 재고 없음 = 전체 품절
