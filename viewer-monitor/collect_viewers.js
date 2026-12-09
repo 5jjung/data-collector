@@ -120,6 +120,26 @@ function withMusinsaEvents(promoText, d) {
   const all = [...String(promoText || '').split('·').map((x) => x.trim()).filter(Boolean), ...ev];
   return [...new Set(all)].join('·');
 }
+// [수정38] '구분' 칸 값: 당사 = 코드그라피, 경쟁 = 타사브랜드 (예전 값 우리/경쟁은 relabelKinds가 바꿈)
+const KIND_OURS = '코드그라피';
+const KIND_COMP = '타사브랜드';
+async function relabelKinds(sheets) {
+  const map = { '우리': KIND_OURS, '경쟁': KIND_COMP };
+  try {
+    const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(title,gridProperties(rowCount)))' });
+    const rowsOf = (t) => (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === t)?.gridProperties?.rowCount || 0;
+    for (const [tab, col] of [[SHEET_NAME, 'I'], [SALES_SHEET, 'X']]) {
+      const n = rowsOf(tab);
+      if (!n) continue;
+      const from = Math.max(2, n - 6000); // 구분 칸은 2026-12-09부터라 최근 줄만 보면 됨
+      const vals = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${tab}'!${col}${from}:${col}${n}` })).data.values || [];
+      if (!vals.some((r) => map[String(r[0] || '').trim()])) continue;
+      const out = vals.map((r) => [map[String(r[0] || '').trim()] || (r[0] ?? '')]);
+      await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: `'${tab}'!${col}${from}`, valueInputOption: 'RAW', requestBody: { values: out } });
+      console.log(`   [안내] '${tab}' 구분 칸 우리/경쟁 → ${KIND_OURS}/${KIND_COMP} (${out.length}줄 확인)`);
+    }
+  } catch (e) { console.warn(`[경고] 구분 값 바꾸기 실패: ${e.message}`); }
+}
 // [수정26] 카테고리 단계·브랜드 4칸. 수집기 v1.3.0 전 데이터는 중분류만(기존 '카테고리' 값) 채움
 function catBrandCols(d) {
   const c = (d && d.category) || {};
@@ -749,6 +769,7 @@ async function main() {
   const competitors = await readCompetitors(sheets); // [수정25]
   await ensureSeasonDropdowns(sheets); // [수정31] 시즌 칸 드롭다운
   await fillCompetitorInfo(sheets, browserCache); // [수정37] 브랜드·상품명 빈칸 자동 채움
+  await relabelKinds(sheets); // [수정38]
 
   for (let i = 0; i < uniqueProducts.length; i++) {
     const { code, name, season } = uniqueProducts[i];
@@ -860,7 +881,7 @@ async function main() {
   for (const [code, c] of browserCache) {
     if (extCodes.has(code) || !isFresh(c) || !c.stock?.detail) continue;
     const comp = competitors.get(code); // [수정25]
-    extras.push({ code, name: (comp && comp.name) || c.stock.detail.goodsNm || '', kind: comp ? '경쟁' : '우리',
+    extras.push({ code, name: (comp && comp.name) || c.stock.detail.goodsNm || '', kind: comp ? KIND_COMP : KIND_OURS,
       season: (comp && comp.season) || seasonOfCode.get(code) || VIEWER_SEASONS[0].season,
       viewers: numOrNull(c.viewers), like: null, delta: null, todayDelta: null, date: stamp.date, time: stamp.time });
   }
@@ -874,7 +895,7 @@ async function main() {
   try { logRanks = rankCats.length ? await fetchCategoryRanks(rankCats) : new Map(); } catch (e) { console.warn(`[경고] 카테고리 순위 실패: ${e.message}`); }
   const ext = (p) => {
     const st = detailOf(p.code);
-    const kind = p.kind || '우리', isComp = kind === '경쟁';
+    const kind = p.kind || KIND_OURS, isComp = kind === KIND_COMP;
     if (!st) return [kind, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', promoNames(promos, p.code, p.season, promoAtNow, isComp), '', '', '', ''];
     const d = st.detail, s = st.stat || {}, v = (x) => (x === null || x === undefined ? '' : x);
     const cat = d.category?.code;
@@ -917,8 +938,8 @@ async function main() {
   await writeMissing(sheets, missingMap);
   // [수정17] 누적 구매수·누적 조회수 하루 기록 (실패해도 아래 알림은 계속)
   const seasonOfAll = new Map([...all, ...extras].map((p) => [p.code, p.season]));
-  const kindOfCode = (code) => (competitors.has(code) && !extCodes.has(code) ? '경쟁' : '우리'); // [수정25]
-  try { await writeSalesDaily(sheets, all, browserCache, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === '경쟁'), kindOfCode); }
+  const kindOfCode = (code) => (competitors.has(code) && !extCodes.has(code) ? KIND_COMP : KIND_OURS); // [수정25]
+  try { await writeSalesDaily(sheets, all, browserCache, stamp, (code) => promoNames(promos, code, seasonOfAll.get(code) || seasonOfCode.get(code) || '', promoAtNow, kindOfCode(code) === KIND_COMP), kindOfCode); }
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
   // [수정29] 무신사 행사 딱지 시작·종료 시각 → '우리행사' 탭
   try {
@@ -1302,7 +1323,7 @@ async function readCompetitors(sheets) {
   return out;
 }
 
-async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '', kindOf = () => '우리') {
+async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '', kindOf = () => KIND_OURS) {
   const fresh = [];
   // [수정22] 보는 사람 목록(products)에 없는 상품(알림 OFF·품절 감시만 하는 상품 등)도
   //   크롬 수집 값이 있으면 모두 기록. 이름은 products → 상세 이름 순.
