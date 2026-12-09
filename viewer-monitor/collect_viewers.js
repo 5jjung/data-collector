@@ -577,7 +577,7 @@ function viewerStockSlackAllowed(date = currentTime()) {
   return isStockSlackTime(date);
 }
 
-async function sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp, watch }) {
+async function sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp, watch, review }) {
   // [수정3] 상품등록 D열 OFF(또는 시즌 OFF) 상품은 품절 블록에서 뺍니다.
   //   좋아요/시청자(hot, spikes)는 감시 ON/OFF와 상관없이 그대로 보냅니다.
   const before = soldOut.length + needCheck.length + returned.length;
@@ -662,6 +662,10 @@ async function sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp
     blocks.push(`↩️ 다시 올라옴 — 재입고 반영됨\n\n${lines}`);
   }
 
+  // [수정36] 확인 요청 (새 딱지 등) — 알림이 나갈 때 같이 붙임
+  if (review && review.lines.length) {
+    blocks.push(`🔎 확인 요청 — 자동으로 처리했지만 맞는지 봐 주세요\n\n${review.lines.map((l, i) => `${i + 1}. ${l}`).join('\n')}`);
+  }
   // [수정2] 메시지 맨 아래에 "누가 보냈는지" 한 줄 추가
   const text = blocks.join('\n\n───────────────\n\n') + '\n\n' + runFooter();
   if (DRY_RUN) {
@@ -674,7 +678,10 @@ async function sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp
     body: JSON.stringify({ text }),
   });
 
-  if (res.ok) console.log('   -> 슬랙 알림 발송 완료');
+  if (res.ok) {
+    console.log('   -> 슬랙 알림 발송 완료');
+    if (review && review.lines.length) { try { await review.markSent(); } catch (e) { console.warn(`[경고] 확인 요청 보냄 표시 실패: ${e.message}`); } }
+  }
   else console.log(`   [경고] 슬랙 발송 실패 (status: ${res.status})`);
 }
 
@@ -918,6 +925,12 @@ async function main() {
       .map(({ p, st }) => ({ code: p.code, name: p.name || st.detail.goodsNm || '', season: p.season || '', labels: st.detail.labels || [], labelInfo: st.detail.labelInfo }));
     await syncMusinsaEvents(sheets, evItems, stamp);
   } catch (e) { console.warn(`[경고] 무신사 행사 기간 기록 실패: ${e.message}`); }
+  // [수정36] 사람이 확인해야 할 것 → 다음 보는사람/품절 슬랙 알림에 '확인 요청'으로 붙임
+  let review = { lines: [], markSent: async () => {} };
+  try {
+    const items = [...all, ...extras].map((p) => detailOf(p.code)).filter(Boolean).map((st) => st.detail);
+    review = await collectReviewItems(sheets, items, browserCache, stamp);
+  } catch (e) { console.warn(`[경고] 확인 요청 점검 실패: ${e.message}`); }
 
   // 보는인원은 기준 미달이지만 좋아요가 확 붙은 상품
   const spikes = all.filter(
@@ -937,7 +950,7 @@ async function main() {
 
   // [수정3] 상품등록 D열/시즌설정 읽기 (읽기만 하고 절대 쓰지 않음)
   const watch = await readWatchStatus(sheets);
-  await sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp, watch });
+  await sendSlackAlert({ hot, spikes, soldOut, needCheck, returned, stamp, watch, review });
 }
 
 // ─────────────────────────────────────────────────────────
@@ -1082,6 +1095,65 @@ async function ensureSeasonDropdowns(sheets) {
     }
     if (requests.length) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests } });
   } catch (e) { console.warn(`[경고] 시즌 드롭다운 설정 실패: ${e.message}`); }
+}
+// [수정36] 확인 요청 모음
+//   ① 처음 보는 무신사 딱지: '딱지_목록' 탭(숨김)에 이름·색·판정·처음 본 시각을 남기고, 아직 안 알린 것만 확인 요청
+//   ② 크롬 수집 데이터 형식 이상(detail 없음): 다른 수집 스크립트가 돌고 있을 때 생김
+const LABEL_SHEET = '딱지_목록';
+const LABEL_HEADER = ['딱지', '코드', '색', '판정', '처음 본 시각', '확인 요청 보냄'];
+async function collectReviewItems(sheets, details, cache, stamp) {
+  const lines = [];
+  const now = `${stamp.date} ${stamp.time}`;
+  await ensureSheets(sheets, [LABEL_SHEET]);
+  const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${LABEL_SHEET}'!A1:F` });
+  const rows = res.data.values || [];
+  if (!rows.length) {
+    await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: `'${LABEL_SHEET}'!A1`, valueInputOption: 'RAW', requestBody: { values: [LABEL_HEADER] } });
+    try {
+      const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title))' });
+      const sid = (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === LABEL_SHEET)?.sheetId;
+      if (sid !== undefined) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [{ updateSheetProperties: { properties: { sheetId: sid, hidden: true }, fields: 'hidden' } }] } });
+    } catch (e) { /* 숨기기 실패는 무시 */ }
+  }
+  const known = new Map(rows.slice(1).map((r, i) => [String(r[0] || '').trim(), { row: i + 2, sent: String(r[5] || '').trim() }]));
+  // 이번에 본 딱지
+  const seen = new Map();
+  for (const d of details) {
+    const info = Array.isArray(d.labelInfo) && d.labelInfo.length ? d.labelInfo : (d.labels || []).map((n) => ({ name: n, code: '', bg: null }));
+    for (const x of info) { const n = String(x.name || '').trim(); if (n && !seen.has(n)) seen.set(n, x); }
+  }
+  const firstRun = rows.length <= 1; // 처음 만드는 날은 지금 붙어 있는 딱지를 기준으로 삼고 알리지 않음
+  const appends = [];
+  for (const [n, x] of seen) {
+    if (known.has(n)) continue;
+    const hasColor = x.bg === null ? null : !!String(x.bg || '').trim();
+    const judged = hasColor === null ? (NON_EVENT_LABELS.includes(n) ? '행사 아님' : '행사') : (hasColor ? '행사' : '행사 아님');
+    appends.push([n, x.code || '', x.bg || '', judged, now, firstRun ? '기준(알림 안 함)' : '']);
+    if (!firstRun) known.set(n, { row: null, sent: '' });
+  }
+  if (appends.length) await sheets.spreadsheets.values.append({ spreadsheetId: SPREADSHEET_ID, range: `'${LABEL_SHEET}'!A:F`, valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS', requestBody: { values: appends } });
+  // 아직 안 알린 새 딱지 (지금 append한 것 포함)
+  const after = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${LABEL_SHEET}'!A1:F` })).data.values || [];
+  const pendingRows = [];
+  after.slice(1).forEach((r, i) => {
+    if (String(r[0] || '').trim() && !String(r[5] || '').trim()) {
+      pendingRows.push(i + 2);
+      lines.push(`새 무신사 딱지 *'${r[0]}'* — '${r[3]}'(으)로 처리함 (색: ${r[2] || '없음'}). ${r[3] === '행사' ? "'우리행사' 칸·탭에 기록 중" : '행사 기록에서 뺌'}. 틀리면 알려 주세요.`);
+    }
+  });
+  // ② 형식 이상
+  let odd = 0;
+  for (const c of cache.values()) if (isFresh(c) && c.stock && typeof c.stock === 'object' && !c.stock.error && !c.stock.gone && !c.stock.detail) odd++;
+  if (odd) lines.push(`크롬 수집 데이터 ${odd}개가 다른 형식이에요(detail 없음). 다른 크롬에 옛 수집 스크립트가 켜져 있는지 확인해 주세요.`);
+  if (lines.length) console.log(`[진단] 확인 요청 ${lines.length}건 (다음 슬랙 알림에 붙임)`);
+  return {
+    lines,
+    markSent: async () => {
+      if (!pendingRows.length) return;
+      await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'RAW',
+        data: pendingRows.map((r) => ({ range: `'${LABEL_SHEET}'!F${r}`, values: [[now]] })) } });
+    },
+  };
 }
 // [수정29] 무신사 행사 딱지(결산 빅세일 등)가 붙은 시각·사라진 시각을 '우리행사' 탭에 자동 기록.
 //   상품·행사마다 한 줄. 붙어 있는 동안은 종료일시 빈칸, 딱지가 사라진 회차에 종료일시를 채움.
