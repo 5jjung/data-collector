@@ -1066,7 +1066,7 @@ async function ensureSeasonDropdowns(sheets) {
     const MUST = { red: 0.976, green: 0.796, blue: 0.612 }, OPT = { red: 1, green: 0.949, blue: 0.8 };
     const guide = {
       [COMP_SHEET]: [['꼭', '경쟁 상품의 무신사 상품번호 (주소 끝 숫자)'], ['꼭', '이 상품을 볼 시즌 (드롭다운)'], ['선택', '비워도 됨'], ['선택', '비우면 무신사 상품명으로 기록'],
-        ['선택', '같이 비교할 우리 상품번호 (쉼표로 여러 개)'], ['선택', '이 날짜부터 수집 (비우면 바로)'], ['선택', '이 날짜까지 수집 (비우면 계속)'], ['선택', 'OFF면 수집 멈춤 (비우면 ON)'], ['선택', '보는 이유 (드롭다운)'], ['선택', '자유 메모']],
+        ['선택', '같이 비교할 우리 상품번호 (쉼표로 여러 개)'], ['선택', '이 날짜부터 수집. 비워 두면 코드를 넣은 날짜가 자동으로 들어감'], ['선택', '이 날짜까지 수집 (비우면 계속)'], ['선택', 'OFF면 수집 멈춤 (비우면 ON)'], ['선택', '보는 이유 (드롭다운)'], ['선택', '자유 메모']],
       [PROMO_SHEET]: [['꼭', '행사 이름'], ['꼭', '시작 (예: 2026-12-10 10:00)'], ['선택', '끝 (날짜만 쓰면 그날 끝까지, 비우면 계속)'], ['선택', '시즌 (드롭다운, 대상 상품코드가 없을 때 이 시즌 전체)'],
         ['선택', '대상 상품번호 (쉼표로 여러 개, 비우면 시즌 전체)'], ['선택', '행사 내용'], ['선택', "자유 메모. '자동: 무신사 딱지'로 시작하는 줄은 코드가 자동으로 쓰는 줄"]],
     };
@@ -1164,6 +1164,19 @@ async function readCompetitors(sheets) {
       return Number.isFinite(ms) ? ms + (isEnd ? 86400000 - 1 : 0) : null;
     };
     const nowMs = currentTime().getTime();
+    // [수정33] 시작일이 비어 있으면 코드를 처음 본 날(=추가한 날)로 자동 채움
+    const today = new Date(nowMs + 9 * 3600000).toISOString().slice(0, 10);
+    const fill = [];
+    rows.slice(1).forEach((r, i) => {
+      if (/^\d{5,}$/.test(String(r[0] ?? '').trim()) && String(r[5] ?? '').trim() === '') {
+        fill.push({ range: `'${COMP_SHEET}'!F${i + 2}`, values: [[today]] });
+        r[5] = today;
+      }
+    });
+    if (fill.length) {
+      await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { valueInputOption: 'USER_ENTERED', data: fill } });
+      console.log(`   [안내] '${COMP_SHEET}' 시작일 빈칸 ${fill.length}개를 오늘(${today})로 채움`);
+    }
     for (const r of rows.slice(1)) {
       const code = String(r[0] ?? '').trim();
       if (!/^\d{5,}$/.test(code)) continue;
