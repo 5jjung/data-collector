@@ -2311,7 +2311,7 @@ async function ensureViewerHistoryTab() {
   if (requests.length) await sheets.spreadsheets.batchUpdate({spreadsheetId,requestBody:{requests}});
   if (!titles.has(SHEET_NAME)) {
     // [수정52] 새로 만든 빈 시트(다른 브랜드 첫 실행)는 기록 탭이 없는 게 정상 → 중단하지 않고 각 단계가 탭을 만듦
-    const fresh = ![...titles].some((t) => t === '상품등록' || t === '좋아요_현황' || /_30분기록$/.test(t) || OLD_SEASON_LOG_RE.test(t));
+    const fresh = ![...titles].some((t) => t === '좋아요_현황' || /_30분기록$/.test(t) || OLD_SEASON_LOG_RE.test(t)); // 품절 탭(상품등록 등)은 먼저 생길 수 있어 기준에서 뺌
     if (fresh) { console.log(`[안내] 새 시트로 보여요 (기록 탭 없음) → 필요한 탭을 새로 만듭니다.`); return; }
     throw new Error(`'${SHEET_NAME}' 탭(옛 이름 26FW좋아요_현황)이 없습니다. 원본 기록 보호를 위해 중단합니다.`);
   }
