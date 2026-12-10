@@ -1276,6 +1276,7 @@ async function main() {
       .map(({ p, st }) => ({ code: p.code, name: p.name || st.detail.goodsNm || '', season: p.season || '', labels: st.detail.labels || [], labelInfo: st.detail.labelInfo }));
     await syncMusinsaEvents(sheets, evItems, stamp);
   } catch (e) { console.warn(`[경고] 무신사 행사 기간 기록 실패: ${e.message}`); }
+  await arrangeTabs(sheets); // [수정54]
   // [수정36] 사람이 확인해야 할 것 → 다음 보는사람/품절 슬랙 알림에 '확인 요청'으로 붙임
   let review = { lines: [], markSent: async () => {} };
   try {
@@ -1690,29 +1691,92 @@ async function readCompetitors(sheets) {
 
 // [수정46] '탭_안내' 탭을 코드가 매 회차 최신 내용으로 다시 씀 (새 탭·칸이 생겨도 따로 실행할 것 없음)
 const TAB_GUIDE_SHEET = '탭_안내';
-function tabGuideRows() {
-  const raw = `수집원본_${VIEWER_SEASONS[0].season}`;
-  return [
-    ['탭 이름', '누가 쓰나', '설명', '보이기'],
-    ['상품등록', '사람이 입력', '감시할 우리 상품 목록. 시즌 ON이면 모두 수집·기록. D열은 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열부터 알림 볼 사이즈 체크.', '보임'],
-    ['시즌설정', '사람이 입력', '시즌별 ON/OFF. ON인 시즌 상품만 수집해요. 새 시즌은 줄만 추가하면 자동으로 수집해요(D열 무신사 태그가 비면 SS→봄·여름, FW→가을·겨울). A열 시즌 이름은 경쟁상품·행사 체크의 시즌 선택 목록으로도 쓰여요.', '보임'],
-    ['경쟁상품', '사람이 입력', '타사 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣으면 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.', '보임'],
-    ['경쟁_비교', '자동 기록', '타사 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.', '보임'],
-    ['26FW', '자동 기록', '시즌 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수 현황. 평일 9~18시 30분마다 갱신.', '보임'],
-    ['26FW_30분기록', '자동 기록', `30분마다 상품별 한 줄: 보는 사람 · 좋아요 · 구분(${KIND_OURS}/${KIND_COMP}) · 판매 상태 · 누적 구매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리/순위 · 행사 · 대/중/소분류 · 브랜드 · 구매 증가(직전 대비). 이 탭에는 최근 ${TRIM_LOG_DAYS}일만 남고, 전체 기록은 '${raw}' 파일에 쌓여요.`, '보임'],
-    ['일별_판매조회', '자동 기록', '상품·날짜별 한 줄: 누적 구매/조회 · 하루 판매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리 순위 · 행사 · 구분 · 분류 · 브랜드 · 보는 사람 최대 · 하루 끝 좋아요 · 품절 칸 수/잰 칸 수. 같은 날은 30분마다 덮어씀. 0=숨김, 처음 보이는 날=공개.', '보임'],
-    ['행사 체크', '자동 기록', '무신사 행사 딱지(결산 빅세일 등)가 상품에 붙은 시각과 사라진 시각. 메모에 사유. 사람이 고칠 칸 없음.', '보임'],
-    ['품절_알림기록', '자동 기록', '품절 · 재입고 · 판매 재개 · 삭제 같은 변동이 생겼을 때만 한 줄씩 추가되는 기록.', '보임'],
-    ['통합이력', '자동 기록', '시즌 구분이 붙은 변동 이력 (시각 · 시즌 · 종류 · 상품 · 내용).', '보임'],
-    ['브라우저_수집', '코드 전용', '중앙 노트북 크롬 수집기가 30분마다 통째로 덮어쓰는 원본 데이터.', '숨김 (코드 전용)'],
-    ['좋아요_현황', '코드 전용', '상품별 직전 좋아요 값. 이름을 바꾸면 크롬 수집이 멈춰요.', '숨김 (코드 전용)'],
-    ['딱지_목록', '코드 전용', '지금까지 본 무신사 딱지와 행사 판정. 새 딱지는 슬랙 알림에 확인 요청으로 한 번 붙어요.', '숨김 (코드 전용)'],
-    ['품절_추적', '코드 전용', '브랜드 목록에서 사라진 상품. 비어 있으면 정상.', '숨김 (코드 전용)'],
-    ['품절_상태저장', '코드 전용', '상품별 직전 품절 상태 (다음 확인 때 비교용).', '숨김 (코드 전용)'],
-    ['품절_대기알림', '코드 전용', '알림 시간 밖에 생긴 품절 변동을 잠깐 모아 두는 곳.', '숨김 (코드 전용)'],
-    ['', '', '', ''],
-    ['※', '', `탭 맨 위에 줄을 넣지 마세요 (코드가 1행을 제목줄로 읽어요). 전체 기록 원본: 무신사 > 수집원본 폴더의 '${raw}' (시즌마다 자동 생성). 이 안내는 코드가 30분마다 새로 써요.`, ''],
+// [수정54] 탭 묶음: 순서·색·숨김을 이 목록 하나로 정함 (탭_안내 내용도 같은 순서)
+//   ① 입력(주황) → ② 보기(초록) → ③ 기록(파랑) → ④ 코드 전용(회색, 숨김). 목록에 없는 탭은 맨 뒤에 그대로 둠.
+const TAB_GROUPS = {
+  guide: { label: '안내', color: { red: 0.4, green: 0.4, blue: 0.4 }, colorName: '진회색' },
+  input: { label: '① 입력 (사람이 채움)', color: { red: 1, green: 0.6, blue: 0 }, colorName: '주황' },
+  view: { label: '② 보기 (자동)', color: { red: 0.2, green: 0.66, blue: 0.33 }, colorName: '초록' },
+  log: { label: '③ 기록 (자동)', color: { red: 0.26, green: 0.52, blue: 0.96 }, colorName: '파랑' },
+  code: { label: '④ 코드 전용 (숨김)', color: { red: 0.75, green: 0.75, blue: 0.75 }, colorName: '회색 · 숨김' },
+};
+function tabLayout() {
+  const S = VIEWER_SEASONS[0].season;
+  const raw = `수집원본_${S}`;
+  const otherSeasons = VIEWER_SEASONS.slice(1).map((x) => x.season);
+  const rows = [
+    ['guide', TAB_GUIDE_SHEET, '지금 보고 있는 안내 탭. 탭은 색으로 묶여 있어요: 주황=사람이 채우는 탭, 초록=지금 상태 보기, 파랑=쌓이는 기록, 숨김=코드 전용.'],
+    ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요. 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열부터 알림 볼 사이즈 체크.`],
+    ['input', '시즌설정', '시즌별 ON/OFF. ON(B열 체크)인 시즌의 상품만 수집해요. 새 시즌은 줄만 추가하면 돼요. A열 시즌 이름은 상품등록·경쟁상품의 시즌 값과 같아야 해요.'],
+    ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣으면 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.`],
+    ['view', S, `${S} 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수. 평일 9~18시 30분마다 갱신.`],
+    ...otherSeasons.map((x) => ['view', x, `${x} 상품별 지금 판매 상태 (위와 같은 형식).`]),
+    ['view', COMPARE_SHEET, `${KIND_COMP} 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.`],
+    ['log', `${S}_30분기록`, `30분마다 상품별 한 줄: 보는 사람 · 좋아요 · 구분(${KIND_OURS}/${KIND_COMP}) · 판매 상태 · 누적 구매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리/순위 · 행사 · 대/중/소분류 · 브랜드 · 구매 증가. 최근 ${TRIM_LOG_DAYS}일만 남고, 전체 기록은 드라이브의 '${raw}' 파일에 쌓여요.`],
+    ...otherSeasons.map((x) => ['log', `${x}_30분기록`, `${x} 30분 기록 (위와 같은 형식).`]),
+    ['log', SALES_SHEET, '상품·날짜별 한 줄: 누적 구매/조회 · 하루 판매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리 순위 · 행사 · 구분 · 분류 · 브랜드 · 보는 사람 최대 · 하루 끝 좋아요 · 품절 칸 수. 같은 날은 30분마다 덮어씀.'],
+    ['log', PROMO_SHEET, '무신사 행사 딱지(결산 빅세일 등)가 상품에 붙은 시각과 사라진 시각. 사람이 고칠 칸 없음.'],
+    ['log', '품절_알림기록', '품절 · 재입고 · 판매 재개 · 삭제 같은 변동이 생겼을 때만 한 줄씩 추가되는 기록.'],
+    ['log', '통합이력', '시즌 구분이 붙은 변동 이력 (시각 · 시즌 · 종류 · 상품 · 내용).'],
+    ['code', BROWSER_SHEET, '중앙 노트북 크롬 수집기가 30분마다 통째로 덮어쓰는 원본 데이터.'],
+    ['code', SNAPSHOT_SHEET, '상품별 직전 좋아요 값. 이름을 바꾸면 크롬 수집이 멈춰요.'],
+    ['code', LABEL_SHEET, '지금까지 본 무신사 딱지와 행사 판정. 새 딱지는 슬랙 알림에 확인 요청으로 한 번 붙어요.'],
+    ['code', MISSING_SHEET, '목록에서 사라진 상품. 비어 있으면 정상.'],
+    ['code', '품절_상태저장', '상품별 직전 품절 상태 (다음 확인 때 비교용).'],
+    ['code', '품절_대기알림', '알림 시간 밖에 생긴 품절 변동을 잠깐 모아 두는 곳.'],
   ];
+  return { rows, raw };
+}
+function tabGuideRows() {
+  const { rows, raw } = tabLayout();
+  const out = [['묶음', '탭 이름', '설명', '탭 색']];
+  let last = '';
+  for (const [g, name, desc] of rows) {
+    const G = TAB_GROUPS[g];
+    out.push([G.label === last ? '' : G.label, name, desc, G.colorName]);
+    last = G.label;
+  }
+  out.push(['', '', '', '']);
+  out.push(['※', '', `탭 맨 위에 줄을 넣지 마세요 (코드가 1행을 제목줄로 읽어요). 숨김 탭은 지우거나 이름을 바꾸지 마세요. 전체 기록 원본: 드라이브의 '${raw}' (시즌마다 자동 생성). 이 안내와 탭 순서·색은 코드가 30분마다 다시 맞춰요.`, '']);
+  return out;
+}
+// [수정54] 탭 순서·색·숨김 정리 + 탭_안내 서식. 빈 '시트1'은 지움. TAB_LAYOUT=off 면 안 함.
+const TAB_LAYOUT = (process.env.TAB_LAYOUT || 'off').trim().toLowerCase();
+async function arrangeTabs(sheets) {
+  if (TAB_LAYOUT !== 'on') return;
+  try {
+    const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title,index,hidden,tabColorStyle))' });
+    const props = (meta.data.sheets || []).map((x) => x.properties);
+    const byTitle = new Map(props.map((p) => [p.title, p]));
+    const req = [];
+    // 빈 기본 탭 삭제 (값이 하나도 없을 때만)
+    for (const t of ['시트1', 'Sheet1']) {
+      const p = byTitle.get(t);
+      if (!p || props.length < 2) continue;
+      const v = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${t}'!A1:Z50` });
+      if (!(v.data.values || []).some((r) => r.some((c) => String(c).trim()))) { req.push({ deleteSheet: { sheetId: p.sheetId } }); byTitle.delete(t); }
+    }
+    const { rows } = tabLayout();
+    let idx = 0;
+    for (const [g, name] of rows) {
+      const p = byTitle.get(name);
+      if (!p) continue;
+      const G = TAB_GROUPS[g];
+      req.push({ updateSheetProperties: { properties: { sheetId: p.sheetId, index: idx++, hidden: g === 'code', tabColorStyle: { rgbColor: G.color } }, fields: 'index,hidden,tabColorStyle' } });
+    }
+    const gid = byTitle.get(TAB_GUIDE_SHEET)?.sheetId;
+    if (gid !== undefined) {
+      req.push(
+        { updateSheetProperties: { properties: { sheetId: gid, gridProperties: { frozenRowCount: 1 } }, fields: 'gridProperties.frozenRowCount' } },
+        { repeatCell: { range: { sheetId: gid, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 4 }, cell: { userEnteredFormat: { textFormat: { bold: true }, backgroundColor: { red: 0.93, green: 0.93, blue: 0.93 } } }, fields: 'userEnteredFormat(textFormat,backgroundColor)' } },
+        { repeatCell: { range: { sheetId: gid, startRowIndex: 1, startColumnIndex: 0, endColumnIndex: 2 }, cell: { userEnteredFormat: { textFormat: { bold: true }, verticalAlignment: 'TOP' } }, fields: 'userEnteredFormat(textFormat,verticalAlignment)' } },
+        { repeatCell: { range: { sheetId: gid, startRowIndex: 1, startColumnIndex: 2, endColumnIndex: 4 }, cell: { userEnteredFormat: { wrapStrategy: 'WRAP', verticalAlignment: 'TOP' } }, fields: 'userEnteredFormat(wrapStrategy,verticalAlignment)' } },
+        ...[[0, 170], [1, 140], [2, 640], [3, 90]].map(([c, px]) => ({ updateDimensionProperties: { range: { sheetId: gid, dimension: 'COLUMNS', startIndex: c, endIndex: c + 1 }, properties: { pixelSize: px }, fields: 'pixelSize' } })),
+      );
+    }
+    if (req.length) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: req } });
+    console.log(`   -> 탭 정리: ${idx}개 탭 순서·색·숨김 맞춤`);
+  } catch (e) { console.warn(`[경고] 탭 정리 실패: ${e.message}`); }
 }
 async function updateTabGuide(sheets) {
   try {
