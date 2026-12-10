@@ -58,5 +58,6 @@ jobs:
           VIEWER_SPREADSHEET_ID: ${{ vars.OPERATING_SPREADSHEET_ID }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_VIEWER }}
           SLACK_WEBHOOK_STOCK: ${{ secrets.SLACK_WEBHOOK_STOCK }}
+          COMPETITOR_SLACK: "on"   # [수정61] 경쟁 상품 슬랙: 변화 바로 + 매일 오전 9시 요약 (끄려면 off)
           MONITOR_MODE: ${{ github.event.inputs.mode || (github.event.schedule == '7,37 0-9 * * 1-5' && 'both') || 'viewer' }}
         run: node collect_viewers.js
