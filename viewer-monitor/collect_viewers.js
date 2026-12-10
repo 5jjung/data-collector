@@ -532,16 +532,56 @@ async function mirrorLogToRaw(sheets, season, rows) {
     const id = await getRawFileId(sheets, season);
     if (await rawIsEmpty(sheets, id, RAW_LOG_TAB)) {
       await copyAllToRaw(sheets, seasonLogSheet(season), id, RAW_LOG_TAB, LIKE_LOG_LAST_COL); // 이번 회차 줄도 포함됨
-      return;
+      return false; // [수정50] 처음 옮겨 적은 회차에는 정리하지 않음
     }
-    if (!rows.length) return;
+    if (!rows.length) return false;
     await sheets.spreadsheets.values.append({
       spreadsheetId: id, range: `'${RAW_LOG_TAB}'!A:${LIKE_LOG_LAST_COL}`, valueInputOption: 'USER_ENTERED',
       insertDataOption: 'INSERT_ROWS', requestBody: { values: rows },
     });
     console.log(`   [수집원본] ${rawFileName(season)} '${RAW_LOG_TAB}'에 ${rows.length}줄 추가`);
+    return true;
   } catch (e) {
     console.warn(`[경고] 수집원본(${season}) 30분기록 쓰기 실패 — 본 시트 기록은 정상: ${e.message}`);
+    return false;
+  }
+}
+// [수정50] 2026-12-10 사용자 결정: 본 시트 'XXFW_30분기록'은 최근 14일만 남김 (전체 기록은 수집원본에).
+//   안전장치: 지울 줄(맨 위부터 이어진 옛 날짜 줄)만큼 수집원본에도 그 날짜 이전 줄이 있고,
+//   수집원본 전체 줄 수가 본 시트 이상일 때만 지움. 하나라도 못 읽으면 지우지 않음.
+//   TRIM_LOG_DAYS=0 이면 정리 끔.
+const TRIM_LOG_DAYS = Number(process.env.TRIM_LOG_DAYS ?? 14);
+const ymdOf = (v) => {
+  if (typeof v === 'number' && Number.isFinite(v)) return new Date(Date.UTC(1899, 11, 30) + Math.floor(v) * 86400000).toISOString().slice(0, 10);
+  const m = String(v ?? '').match(/(\d{4})\D+(\d{1,2})\D+(\d{1,2})/);
+  return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : '';
+};
+async function trimLogTab(sheets, season, today) {
+  if (!(TRIM_LOG_DAYS > 0)) return;
+  try {
+    const [y, mo, d] = today.split('-').map(Number);
+    const cutoff = new Date(Date.UTC(y, mo - 1, d) - (TRIM_LOG_DAYS - 1) * 86400000).toISOString().slice(0, 10); // 이 날짜부터 남김
+    const tab = seasonLogSheet(season);
+    const main = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${tab}'!C2:C`, valueRenderOption: 'UNFORMATTED_VALUE' })).data.values || [];
+    let k = 0;
+    while (k < main.length) { const dt = ymdOf(main[k]?.[0]); if (!dt || dt >= cutoff) break; k++; }
+    if (!k) return;
+    const id = await getRawFileId(sheets, season);
+    const raw = (await sheets.spreadsheets.values.get({ spreadsheetId: id, range: `'${RAW_LOG_TAB}'!C2:C`, valueRenderOption: 'UNFORMATTED_VALUE' })).data.values || [];
+    const rawOld = raw.filter((r) => { const dt = ymdOf(r?.[0]); return dt && dt < cutoff; }).length;
+    if (raw.length < main.length || rawOld < k) {
+      console.warn(`[경고] '${tab}' 정리 안 함 — 수집원본 줄이 모자람 (본 ${main.length}/원본 ${raw.length}, 지울 ${k}/원본 옛 줄 ${rawOld})`);
+      return;
+    }
+    const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title))' });
+    const sid = (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === tab)?.sheetId;
+    if (sid === undefined) return;
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
+      { deleteDimension: { range: { sheetId: sid, dimension: 'ROWS', startIndex: 1, endIndex: 1 + k } } },
+    ] } });
+    console.log(`   [정리] '${tab}' ${cutoff} 이전 ${k}줄 삭제 (수집원본에 보관됨, 최근 ${TRIM_LOG_DAYS}일 남김)`);
+  } catch (e) {
+    console.warn(`[경고] '${seasonLogSheet(season)}' 정리 실패 — 지우지 않음: ${e.message}`);
   }
 }
 // 일별_판매조회: 오늘 줄을 현재 시즌 수집원본에 같은 방식(날짜+상품번호 1줄, 덮어쓰기)으로
@@ -1184,7 +1224,7 @@ async function main() {
     for (const { season } of VIEWER_SEASONS) {
       const rows = [...loggable, ...extras].filter((p) => p.season === season).map(toRow);
       if (rows.length) await appendLog(sheets, rows, seasonLogSheet(season));
-      if (rows.length) await mirrorLogToRaw(sheets, season, rows); // [수정44]
+      if (rows.length && await mirrorLogToRaw(sheets, season, rows)) await trimLogTab(sheets, season, stamp.date); // [수정44] [수정50]
     }
   } else console.log('   -> 정상 수집된 좋아요/보는 사람 수가 없어 기록을 건너뜁니다.');
   console.log(`[진단] 좋아요 수집 ${all.filter(p => p.like !== null).length}개 / 기록 신규 ${logRows.length}행`);
@@ -1640,7 +1680,7 @@ function tabGuideRows() {
     ['경쟁상품', '사람이 입력', '타사 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣으면 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.', '보임'],
     ['경쟁_비교', '자동 기록', '타사 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.', '보임'],
     ['26FW', '자동 기록', '시즌 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수 현황. 평일 9~18시 30분마다 갱신.', '보임'],
-    ['26FW_30분기록', '자동 기록', `30분마다 상품별 한 줄: 보는 사람 · 좋아요 · 구분(코드그라피/타사브랜드) · 판매 상태 · 누적 구매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리/순위 · 행사 · 대/중/소분류 · 브랜드 · 구매 증가(직전 대비). 전체 기록은 '${raw}' 파일에도 같이 쌓여요.`, '보임'],
+    ['26FW_30분기록', '자동 기록', `30분마다 상품별 한 줄: 보는 사람 · 좋아요 · 구분(코드그라피/타사브랜드) · 판매 상태 · 누적 구매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리/순위 · 행사 · 대/중/소분류 · 브랜드 · 구매 증가(직전 대비). 이 탭에는 최근 ${TRIM_LOG_DAYS}일만 남고, 전체 기록은 '${raw}' 파일에 쌓여요.`, '보임'],
     ['일별_판매조회', '자동 기록', '상품·날짜별 한 줄: 누적 구매/조회 · 하루 판매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리 순위 · 행사 · 구분 · 분류 · 브랜드 · 보는 사람 최대 · 하루 끝 좋아요 · 품절 칸 수/잰 칸 수. 같은 날은 30분마다 덮어씀. 0=숨김, 처음 보이는 날=공개.', '보임'],
     ['행사 체크', '자동 기록', '무신사 행사 딱지(결산 빅세일 등)가 상품에 붙은 시각과 사라진 시각. 메모에 사유. 사람이 고칠 칸 없음.', '보임'],
     ['품절_알림기록', '자동 기록', '품절 · 재입고 · 판매 재개 · 삭제 같은 변동이 생겼을 때만 한 줄씩 추가되는 기록.', '보임'],
