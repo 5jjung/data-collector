@@ -1711,7 +1711,7 @@ function tabLayout() {
   const otherSeasons = VIEWER_SEASONS.slice(1).map((x) => x.season);
   const rows = [
     ['guide', TAB_GUIDE_SHEET, '지금 보고 있는 안내 탭. 탭은 색으로 묶여 있어요: 주황=사람이 채우는 탭, 초록=지금 상태 보기, 파랑=쌓이는 기록, 숨김=코드 전용.'],
-    ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요 (C열 상품명은 비워 두면 자동). 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열부터 알림 볼 사이즈 체크.`],
+    ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요 (C열 상품명은 비워 두면 자동). 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열 체크 = 재고 5개 이하 알림 (예약발송 상품은 비워 두기). G열부터 알림 볼 사이즈 체크.`],
     ['input', '시즌설정', '시즌별 ON/OFF. ON(B열 체크)인 시즌의 상품만 수집해요. 새 시즌은 줄만 추가하면 돼요. A열 시즌 이름은 상품등록·경쟁상품의 시즌 값과 같아야 해요.'],
     ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣거나 K열에서 우리 카테고리를 고르면(그 카테고리 우리 상품 전부) 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.`],
     ['view', S, `${S} 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수. 평일 9~18시 30분마다 갱신.`],
@@ -1988,7 +1988,11 @@ const OWNER_HEADER=['담당자명','Slack 멤버 ID','사용 여부'];
 const SEASON_RE=/^\d{2}(SS|FW)$/;
 const BASE_SEASON_HEADER=['상품번호','상품명','감시 여부','판매 상태','품절 옵션','판매중 옵션','문제 발생 시각','마지막 알림','마지막 확인','현재 좋아요','직전 좋아요','좋아요 증감','오늘 좋아요 증가','최근 보는 사람 수','좋아요 마지막 확인 시각'];
 const SEASON_LOG_HEADER=['시각','종류','상품번호','상품명','내용','상품 URL'];
-const OPTION_START=5; // 상품등록 F열부터 실제 옵션명 헤더를 동적으로 추가 (E열 URL)
+const OPTION_START=6; // [수정58] 상품등록 G열부터 실제 옵션명 헤더를 동적으로 추가 (E열 URL, F열 재고 적음 알림 체크)
+// [수정58] F열에 체크한 상품만, 감시 사이즈의 남은 수량이 LOW_STOCK개 이하(1개 이상)로 처음 떨어질 때 품절과 같은 시간대에 알림 (예약발송 상품은 체크 안 하면 됨)
+const LOW_STOCK=5;
+const LOW_HEADER='재고 5개 이하 알림';
+const LOW_COL=5;
 // [수정55] 옵션 칸 방식. full(기본·코드그라피) = 옵션 이름 그대로 한 칸씩.
 //   size(키뮤어) = 한 상품에 색이 여러 개라 "블랙 / M", "카멜_L"처럼 옵션이 많아서 사이즈만 칸으로 씀 (M 칸 체크 = 모든 색의 M 감시)
 const OPTION_COLUMN_MODE=(process.env.OPTION_COLUMN_MODE||'full').trim().toLowerCase();
@@ -2034,13 +2038,16 @@ async function getProduct(g){
     label:(x.optionValues||[]).map(v=>v.name).join(' / ')||x.managedCode||String(x.no),
     active:x.activated!==false,
   }));
-  const sizes={};
+  const sizes={},remain={};
   if(options.length){
     // 재고: productVariantId(=옵션 번호)별로 outOfStock이 false면 "재고 있음"
     const stock=new Map((s.inventory||[]).map(x=>[String(x.productVariantId),x.outOfStock===false]));
     for(const o of options)sizes[o.label]=o.active&&stock.get(String(o.no))===true;
+    // [수정58] 남은 수량 (수집기 1.3.2+/키뮤어 1.3.3+가 보냄. 없으면 빈 값)
+    const qty=new Map((s.inventory||[]).filter(x=>typeof x.remainQuantity==='number').map(x=>[String(x.productVariantId),x.remainQuantity]));
+    for(const o of options)if(qty.has(String(o.no)))remain[o.label]=qty.get(String(o.no));
   }
-  return {name:d.goodsNm||g,status,sizes,cache:null};
+  return {name:d.goodsNm||g,status,sizes,remain,cache:null};
 }
 function issue(st,w,sizeRemind){if(st.status==='STAND_BY_SALE'||st.status==='UNKNOWN')return null;if(st.status!=='SALE')return '🚫 '+(ko[st.status]||st.status);if(!sizeRemind)return null;const missing=Object.keys(st.sizes||{}).filter(k=>watched(w,k)&&!st.sizes[k]);return missing.length?'❌ '+missing.join(', ')+' 품절':null;}
 function diff(old,cur,w,restock){const out=[];if(old.status!==cur.status){if(cur.status==='SALE'){if(restock)out.push('✅ 판매 재개');}else out.push('🚫 '+(ko[cur.status]||cur.status));}if(cur.status==='GONE')return out;for(const [k,v] of Object.entries(cur.sizes||{})){if(!watched(w,k))continue;if(old.sizes?.[k]===true&&!v)out.push(`❌ ${k} 품절`);else if(old.sizes?.[k]===false&&v&&restock)out.push(`✅ ${k} 재입고`);}for(const [k,v] of Object.entries(old.sizes||{})){if(!(k in cur.sizes)&&v&&old.status!=='GONE'&&watched(w,k))out.push(`❌ ${k} 옵션 삭제`);}return out;}
@@ -2062,6 +2069,13 @@ if(oldRegistryHeader.some(x=>String(x||'').trim())){
   if(!oldRegistryHeader[4])await put(`'${NAMES.registry}'!E1`,[['URL']]);
 }
 await ensureHeader(NAMES.registry,REG_HEADER);
+// [수정58] F열 '재고 5개 이하 알림' 칸이 없으면 F열 자리에 칸을 끼워 넣음 (기존 사이즈 칸과 체크는 오른쪽으로 그대로 밀림)
+{const h=((await read(`'${NAMES.registry}'!F1`))[0]||[])[0];
+ if(String(h||'').trim()!==LOW_HEADER){
+   await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:[{insertDimension:{range:{sheetId:byName.get(NAMES.registry),dimension:'COLUMNS',startIndex:LOW_COL,endIndex:LOW_COL+1},inheritFromBefore:false}}]}});
+   await put(`'${NAMES.registry}'!F1`,[[LOW_HEADER]]);
+   console.log(`   -> 상품등록 F열에 '${LOW_HEADER}' 칸 추가 (사이즈 칸은 G열부터)`);
+ }}
 await ensureHeader(NAMES.seasons,SEASON_HEADER);
 await ensureHeader(NAMES.pending,['시각','상품번호','메시지']);
 // 기존 상품등록 탭을 새 양식으로 덮어쓰지 않는다. 기존 데이터가 있으면 안전하게 중단한다.
@@ -2159,14 +2173,14 @@ for(const season of allSeasons){
 await ensureHeader(NAMES.history,['시각','시즌','종류','상품번호','상품명','내용','상품 URL']);
 // 상품등록: 옵션은 상품 API가 제공한 실제 옵션명으로만 열을 추가한다.
 // 옵션별 체크는 기본 TRUE로 초기화하고, 사용자가 해제하면 이후 자동 실행에서 유지한다.
-let optionHeaders=(await read(`'${NAMES.registry}'!F1:ZZ1`))[0]||[];
+let optionHeaders=(await read(`'${NAMES.registry}'!G1:ZZ1`))[0]||[]; // [수정58] G열부터
 let optionColumn=new Map(optionHeaders.map((v,i)=>[String(v),OPTION_START+i]).filter(x=>x[0]));
 // [수정55] size 방식인데 예전 '색+사이즈' 칸이 있으면, 사람이 해제한 칸(FALSE)이 없을 때만 옵션 칸을 비우고 사이즈 칸으로 다시 만듦
 if(OPTION_COLUMN_MODE==='size'&&optionHeaders.some(h=>String(h).trim()&&colKey(h)!==String(h))){
   const touched=rows.some(r=>r.slice(OPTION_START).some(v=>v===false||String(v).toUpperCase()==='FALSE'));
-  if(touched)console.warn('[경고] 상품등록 옵션 칸에 해제한 체크가 있어 사이즈 칸으로 바꾸지 않았어요. F열부터 옵션 칸을 지우면 다음 회차에 사이즈 칸으로 다시 만들어요.');
+  if(touched)console.warn('[경고] 상품등록 옵션 칸에 해제한 체크가 있어 사이즈 칸으로 바꾸지 않았어요. G열부터 옵션 칸을 지우면 다음 회차에 사이즈 칸으로 다시 만들어요.');
   else{
-    await sheets.spreadsheets.values.clear({spreadsheetId:ID,range:`'${NAMES.registry}'!F1:ZZ`});
+    await sheets.spreadsheets.values.clear({spreadsheetId:ID,range:`'${NAMES.registry}'!G1:ZZ`});
     await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:[{setDataValidation:{range:{sheetId:byName.get(NAMES.registry),startRowIndex:0,startColumnIndex:OPTION_START}}}]}});
     for(const r of rows)r.length=Math.min(r.length,OPTION_START);
     optionHeaders=[];optionColumn=new Map();
@@ -2202,7 +2216,7 @@ for(const g of [...new Set(candidate.map(r=>r.goodsNo))]){
 // 사용자가 해제한 FALSE 값은 절대로 다시 TRUE로 바꾸지 않는다.
 const checkboxRequests=[];
 // 상품 감시 ON/OFF (D열) 및 시즌설정 (B열) 체크박스
-for(const [sheetName,col,start,end] of [[NAMES.registry,3,1,Math.max(2,rows.length+1)],[NAMES.seasons,1,1,Math.max(2,seasonRows.length+newSeasons.length+1)]]){
+for(const [sheetName,col,start,end] of [[NAMES.registry,3,1,Math.max(2,rows.length+1)],[NAMES.registry,LOW_COL,1,Math.max(2,rows.length+1)] /* [수정58] */,[NAMES.seasons,1,1,Math.max(2,seasonRows.length+newSeasons.length+1)]]){
   checkboxRequests.push({setDataValidation:{range:{sheetId:byName.get(sheetName),startRowIndex:start,endRowIndex:end,startColumnIndex:col,endColumnIndex:col+1},rule:{condition:{type:'BOOLEAN'},strict:true,showCustomUi:true}}});
 }
 
@@ -2242,7 +2256,7 @@ for(const r of productRows){const cur=fetched.get(r.goodsNo);r.w={only:[],skip:[
 // [수정21] grouped = 시즌 ON 상품 전체 (조회·상태저장·기록 대상). alertOn = 그중 D열 ON (슬랙 알림 대상).
 const grouped=new Map();for(const r of productRows){if(r.goodsNo&&seasonMap.get(r.season)===true){if(!grouped.has(r.goodsNo))grouped.set(r.goodsNo,[]);grouped.get(r.goodsNo).push(r);}}
 const alertOn=new Set([...grouped].filter(([g,group])=>group.some(r=>r.enabled)).map(([g])=>g)); // [수정21]
-const alerts=[],reminders=[],urgents=[],urgentGoods=[],logs=[],seasonLogs=new Map();
+const alerts=[],lowAlerts=[],lowGoods=[],reminders=[],urgents=[],urgentGoods=[],logs=[],seasonLogs=new Map();
 // 대기알림 읽기: t=처음 쌓인 시각, g=상품번호, line=보낼 문장
 let pending=(await read(`'${NAMES.pending}'!A2:C`)).filter(r=>r[1]&&r[2]).map(r=>({t:String(r[0]||stamp),g:String(r[1]),line:String(r[2])}));
 const nextState=new Map(state);
@@ -2285,6 +2299,14 @@ if(notify&&urgentOpen&&hasIssue&&merged.lastUrgentDate!==kst.date){
   urgents.push(line(`🚨 *15시 MD 최종 확인 필요* — ${summary}`));
   urgentGoods.push(g);
 }
+// [수정58] 재고 적음: F열 체크 + 알림 ON 상품만. 새로 LOW_STOCK개 이하가 된 사이즈만 한 번 알림. 시간 밖이면 다음 허용 시간에 알림.
+{const lowOn=notify&&group.some(r=>r.raw[LOW_COL]===true||truth(r.raw[LOW_COL]));
+ const curLow=merged.status==='SALE'?Object.entries(cur.remain||{}).filter(([k,q])=>merged.sizes[k]&&q>0&&q<=LOW_STOCK&&group.some(r=>watched(r.w,k))).map(([k])=>k):[];
+ const oldLow=(old?.low||[]).filter(k=>curLow.includes(k));
+ if(!lowOn)merged.low=[];
+ else{const fresh=curLow.filter(k=>!oldLow.includes(k));
+   if(fresh.length&&changeOpen){const msg=`📦 재고 ${LOW_STOCK}개 이하 — `+fresh.map(k=>`${k} ${cur.remain[k]}개`).join(' · ');lowAlerts.push(line(msg));lowGoods.push([g,oldLow]);logs.push([stamp,'재고 적음',merged.name,msg,url(g)]);merged.low=curLow;}
+   else merged.low=changeOpen?curLow:oldLow;}}
 nextState.set(g,{old:merged,cache:cur.cache});for(const r of group){const keys=Object.keys(merged.sizes||{}).filter(k=>watched(r.w,k));const sold=merged.status==='GONE'?[]:keys.filter(k=>!merged.sizes[k]);const available=merged.status==='GONE'?[]:keys.filter(k=>merged.sizes[k]);const status=merged.status==='SALE'&&sold.length?'사이즈 품절':ko[merged.status]||merged.status;r.out=[merged.name,(merged.status==='SALE'&&!sold.length?'✅ ':'🚫 ')+status,sold.join(', '),available.join(', '),merged.issueSince?fmt(new Date(merged.issueSince)):'',merged.lastAlert?fmt(new Date(merged.lastAlert)):'',stamp];}}
 // 좋아요_현황 스냅샷에서 최근 수집값 읽기 (기록 탭은 절대 초기화하지 않음).
 const snapshotRows=await read("'좋아요_현황'!A2:J");
@@ -2364,7 +2386,9 @@ async function send(title,lines){
 // [수정6] 대기알림은 30건만 보내고 나머지를 "…외 N건"으로 버리던 것을 → 전부 보냄
 //   (send()가 30줄씩 나눠 여러 메시지로 보내줍니다)
 let delivered=[];if(changeOpen&&pending.length){const held=pending.map(x=>x.line);if(await send(`🌙 *알림 시간 외 변동* (${pending.length}건)`,held)){delivered=pending;pending=[];}}
-await send(`🔔 *무신사 상품 변동* (${alerts.length}건)`,alerts);await send(`⏰ *아직 해결 안 된 상품* (${reminders.length}건)`,reminders);
+await send(`🔔 *무신사 상품 변동* (${alerts.length}건)`,alerts);
+// [수정58] 재고 적음 알림. 못 보내면 다음 회차에 다시 알리도록 이전 값으로 되돌림
+if(lowAlerts.length&&!(await send(`📦 *재고 ${LOW_STOCK}개 이하* (${lowAlerts.length}건)`,lowAlerts))){for(const [g,prev] of lowGoods){const item=nextState.get(g);if(item?.old)item.old.low=prev;}}await send(`⏰ *아직 해결 안 된 상품* (${reminders.length}건)`,reminders);
 const urgentDelivered=await send(`🚨 *15:00 MD 승인/조치 최종 확인* (${urgents.length}건)`,urgents);
 if(urgentDelivered&&urgents.length){for(const g of urgentGoods){const item=nextState.get(g);if(item?.old)item.old.lastUrgentDate=kst.date;}
   const urgentLog=urgentGoods.map(g=>[stamp,'15시 긴급 점검',nextState.get(g)?.old?.name||g,'미해결 상태 MD 확인 요청',url(g)]);logs.push(...urgentLog);
