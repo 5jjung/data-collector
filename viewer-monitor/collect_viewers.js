@@ -127,6 +127,7 @@ async function loadViewerSeasons(sheets) {
 // [수정51] 2026-12-10: 같은 코드를 다른 브랜드(키뮤어 등) 저장소에서도 쓰도록 브랜드는 환경변수로.
 //   BRAND_SLUG = 무신사 브랜드 주소의 영문 이름 (musinsa.com/brand/○○○), BRAND_LABEL = 시트·슬랙에 쓰는 이름
 const BRAND_SLUG = process.env.BRAND_SLUG === undefined ? 'codegraphy' : process.env.BRAND_SLUG.trim(); // 설정은 했는데 비어 있으면 '' → 수집 중단(다른 브랜드 목록이 섞이지 않게)
+const LISTING_SOURCE = (process.env.LISTING_SOURCE || 'brand').trim().toLowerCase(); // [수정53] brand | registry
 const listingUrl = (tag) => `https://www.musinsa.com/brand/${BRAND_SLUG}/products?tag=${tag}&gf=A`;
 const SPREADSHEET_ID = process.env.VIEWER_SPREADSHEET_ID;
 // [수정20] 탭 이름 정리 (2026-12-09): 'XXFW좋아요_현황' → 'XXFW_30분기록' (옛 탭은 ensureViewerHistoryTab이 이름만 바꿈)
@@ -1024,7 +1025,19 @@ async function main() {
   // ★ 다중 URL 처리: VIEWER_SEASONS 에 적힌 시즌·태그를 모두 수집 ([수정4])
   //   상품마다 어느 시즌 목록에서 찾았는지(season)를 같이 기억합니다.
   const productList = [];
-  for (const { season, tags } of VIEWER_SEASONS) {
+  // [수정53] LISTING_SOURCE=registry: 무신사 브랜드 페이지에 시즌 태그가 없는 브랜드(키뮤어 등)는
+  //   브랜드 목록 대신 '상품등록' 탭(시즌설정 ON 시즌)의 상품번호를 수집 대상으로 씀
+  if (LISTING_SOURCE === 'registry') {
+    const onSeasons = new Set(VIEWER_SEASONS.map((x) => x.season));
+    const reg = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: "'상품등록'!A2:C" })).data.values || [];
+    for (const r of reg) {
+      const season = String(r[0] || '').trim().toUpperCase();
+      const m = String(r[1] || '').match(/(\d{5,})/);
+      if (m && onSeasons.has(season)) productList.push({ code: m[1], name: String(r[2] || '').trim(), season });
+    }
+    console.log(`   -> 상품등록에서 ${productList.length}개 (시즌 ${[...onSeasons].join(',')})`);
+  }
+  for (const { season, tags } of (LISTING_SOURCE === 'registry' ? [] : VIEWER_SEASONS)) {
     for (const tag of tags) {
       const products = await getProductList(page, listingUrl(tag));
       productList.push(...products.map((p) => ({ ...p, season })));
@@ -1049,6 +1062,8 @@ async function main() {
   const all = [];
   // [수정16] 무신사에 직접 묻지 않고 '브라우저_수집' 탭을 한 번 읽어 둡니다.
   const browserCache = await loadBrowserCache(sheets, SPREADSHEET_ID);
+  // [수정53] 상품등록에서 가져온 상품은 이름이 비어 있을 수 있음 → 크롬이 읽은 상품명으로 채움
+  for (const p of uniqueProducts) if (!p.name) { const n = browserCache.get(p.code)?.stock?.detail?.goodsNm; if (n) p.name = n; }
   // [수정23] 상품등록 시즌 (브랜드 목록에 없는 상품의 30분 줄을 어느 시즌 탭에 넣을지)
   const seasonOfCode = new Map();
   try {
