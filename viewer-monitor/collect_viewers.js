@@ -1685,6 +1685,7 @@ async function readCompetitors(sheets) {
       if ((st !== null && nowMs < st) || (en !== null && nowMs > en)) continue;
       out.set(code, { season: String(r[1] || '').trim().toUpperCase(), brand: String(r[2] || '').trim(), name: String(r[3] || '').trim(),
         compare: String(r[4] ?? '').split(/[^0-9]+/).filter((x) => x.length >= 5), reason: String(r[8] ?? '').trim(), // [수정45]
+        compareWords: String(r[4] ?? '').split(/[,\n]/).map((x) => x.trim()).filter((x) => x && !/^\d+$/.test(x)), // [수정60] E열 글자(예: 코트) = 이름·카테고리에 그 말이 들어간 우리 상품
         compareCats: String(r[10] ?? '').split(/[,\n]/).map((x) => x.trim()).filter(Boolean) }); // [수정56] K열 카테고리 (자동 묶음 없음)
     }
     console.log(`[진단] 경쟁상품 수집 대상 ${out.size}개`);
@@ -1713,7 +1714,7 @@ function tabLayout() {
     ['guide', TAB_GUIDE_SHEET, '지금 보고 있는 안내 탭. 탭은 색으로 묶여 있어요: 주황=사람이 채우는 탭, 초록=지금 상태 보기, 파랑=쌓이는 기록, 숨김=코드 전용.'],
     ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요 (C열 상품명은 비워 두면 자동). 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열 체크 = 재고 5개 이하 알림, 시간 제한 없이 바로 (예약발송 상품은 비워 두기). G열부터 알림 볼 사이즈 체크.`],
     ['input', '시즌설정', '시즌별 ON/OFF. ON(B열 체크)인 시즌의 상품만 수집해요. 새 시즌은 줄만 추가하면 돼요. A열 시즌 이름은 상품등록·경쟁상품의 시즌 값과 같아야 해요.'],
-    ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣거나 K열에서 우리 카테고리를 고르면(그 카테고리 우리 상품 전부) 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.`],
+    ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드나 글자(예: 코트 → 이름·카테고리에 '코트'가 들어간 우리 상품 전부)를 넣거나 K열에서 우리 카테고리를 고르면(그 카테고리 우리 상품 전부) 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.`],
     ['view', S, `${S} 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수. 평일 9~18시 30분마다 갱신.`],
     ...otherSeasons.map((x) => ['view', x, `${x} 상품별 지금 판매 상태 (위와 같은 형식).`]),
     ['view', COMPARE_SHEET, `${KIND_COMP} 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.`],
@@ -1826,8 +1827,14 @@ async function writeCompareTab(sheets, competitors, items, info, detailOf, stamp
       if (values.length > 1) values.push(COMPARE_HEADER.map(() => ''));
       const cats = c.compareCats || [];
       const byCat = cats.length ? ourCodes.filter((x) => { const l = catLabel(x); return cats.some((k) => k === l || l.endsWith(`> ${k}`)); }) : [];
-      const oursList = [...new Set([...(c.compare || []), ...byCat])];
-      for (const ours of oursList) values.push(rowFor(g, ours, KIND_OURS, byCat.includes(ours) && !(c.compare || []).includes(ours) ? `카테고리: ${catLabel(ours)}` : ''));
+      const words = c.compareWords || [];
+      const textOf = (x) => { const d = detailOf(x)?.detail || {}, k = d.category || {}; return [itemOf.get(x)?.name, d.goodsNm, catLabel(x), k.d3Name].filter(Boolean).join(' '); };
+      const byWord = words.length ? ourCodes.filter((x) => { const t = textOf(x); return words.some((w) => t.includes(w)); }) : [];
+      const oursList = [...new Set([...(c.compare || []), ...byCat, ...byWord])];
+      for (const ours of oursList) {
+        const why = (c.compare || []).includes(ours) ? '' : byCat.includes(ours) ? `카테고리: ${catLabel(ours)}` : `키워드: ${words.filter((w) => textOf(ours).includes(w)).join(', ')}`;
+        values.push(rowFor(g, ours, KIND_OURS, why));
+      }
       const r = rowFor(g, code, KIND_COMP, c.reason || '');
       if (!r[2]) r[2] = c.brand || '';
       if (!r[4]) r[4] = c.name || '';
