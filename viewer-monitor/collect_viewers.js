@@ -1490,7 +1490,7 @@ async function ensureSeasonDropdowns(sheets) {
     const guide = {
       // [수정37] 색은 사람이 손으로 넣는 칸에만. '자동' 칸은 색 없음.
       [COMP_SHEET]: [['꼭', '경쟁 상품의 무신사 상품번호 (주소 끝 숫자)'], ['꼭', '이 상품을 볼 시즌 (드롭다운)'], ['자동', '비워 두면 무신사 브랜드명이 자동으로 들어감'], ['자동', '비워 두면 무신사 상품명이 자동으로 들어감'],
-        ['선택', '같이 비교할 우리 상품번호 (쉼표로 여러 개)'], ['자동', '비워 두면 코드를 넣은 날짜가 자동으로 들어감 (미래 날짜를 적으면 그날부터 수집)'], ['선택', '이 날짜까지만 수집 (비우면 계속)'], ['선택', 'OFF면 수집 멈춤 (비우면 ON)'], ['선택', '보는 이유 (드롭다운)'], ['선택', '자유 메모']],
+        ['선택', '같이 비교할 우리 상품번호 (쉼표로 여러 개)'], ['자동', '비워 두면 코드를 넣은 날짜가 자동으로 들어감 (미래 날짜를 적으면 그날부터 수집)'], ['선택', '이 날짜까지만 수집 (비우면 계속)'], ['선택', 'OFF면 수집 멈춤 (비우면 ON)'], ['선택', '보는 이유 (드롭다운)'], ['선택', '자유 메모'], ['선택', '같이 비교할 우리 상품 카테고리 (드롭다운). 고르면 그 카테고리의 우리 상품 전부와 비교. 상품코드(E열)와 같이 써도 됨']],
       [PROMO_SHEET]: [['자동', '무신사 행사 딱지 이름'], ['자동', '딱지를 처음 확인한 회차'], ['자동', '딱지가 사라진 것을 확인한 회차 (진행 중이면 빈칸)'], ['자동', '시즌'],
         ['자동', '상품번호'], ['자동', '상품명'], ['자동', '시작·종료 시각이 정해진 사유']],
     };
@@ -1626,14 +1626,18 @@ function promoNames(promos, code, season, atMs, isComp = false) {
 //   수집 칸: OFF면 안 모음, 비워 두거나 ON이면 모음. 시작일·종료일이 있으면 그 기간만.
 // ─────────────────────────────────────────────────────────
 const COMP_SHEET = '경쟁상품';
-const COMP_HEADER = ['상품코드', '시즌', '브랜드', '상품명', '비교할 우리 상품코드', '시작일', '종료일', '수집', '보는 이유', '메모'];
+const COMP_HEADER = ['상품코드', '시즌', '브랜드', '상품명', '비교할 우리 상품코드', '시작일', '종료일', '수집', '보는 이유', '메모', '비교할 우리 카테고리']; // [수정56] K열 추가
 const COMP_REASONS = ['카테고리 경쟁', '가격 경쟁', '디자인 유사', '브랜드 벤치마크', '기타'];
 async function readCompetitors(sheets) {
   const out = new Map();
   try {
     await ensureSheets(sheets, [COMP_SHEET]);
-    const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_SHEET}'!A1:J`, valueRenderOption: 'UNFORMATTED_VALUE' });
+    const res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_SHEET}'!A1:K`, valueRenderOption: 'UNFORMATTED_VALUE' });
     const rows = res.data.values || [];
+    // [수정56] 기존 탭에 K열 제목이 없으면 채움
+    if (rows.length && rows[0].some((v) => String(v).trim()) && String(rows[0][10] ?? '').trim() !== COMP_HEADER[10]) {
+      await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_SHEET}'!K1`, valueInputOption: 'RAW', requestBody: { values: [[COMP_HEADER[10]]] } });
+    }
     if (!rows.length || !rows[0].some((v) => String(v).trim())) {
       await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_SHEET}'!A1`, valueInputOption: 'RAW', requestBody: { values: [COMP_HEADER] } });
       // 수집 칸 ON/OFF, 보는 이유 드롭다운, 날짜 칸 날짜 형식
@@ -1680,10 +1684,8 @@ async function readCompetitors(sheets) {
       const st = day(r[5], false), en = day(r[6], true);
       if ((st !== null && nowMs < st) || (en !== null && nowMs > en)) continue;
       out.set(code, { season: String(r[1] || '').trim().toUpperCase(), brand: String(r[2] || '').trim(), name: String(r[3] || '').trim(),
-        // [수정56] E열: 상품코드(0으로 시작 안 함) = 그 상품, 카테고리 코드(0으로 시작, 예 002007) = 그 카테고리 우리 상품 전부, 비우면 같은 카테고리 자동
-        compare: String(r[4] ?? '').split(/[^0-9]+/).filter((x) => x.length >= 5 && !x.startsWith('0')),
-        compareCats: String(r[4] ?? '').split(/[^0-9]+/).filter((x) => x.length >= 3 && x.startsWith('0')),
-        reason: String(r[8] ?? '').trim() }); // [수정45]
+        compare: String(r[4] ?? '').split(/[^0-9]+/).filter((x) => x.length >= 5), reason: String(r[8] ?? '').trim(), // [수정45]
+        compareCats: String(r[10] ?? '').split(/[,\n]/).map((x) => x.trim()).filter(Boolean) }); // [수정56] K열 카테고리 (자동 묶음 없음)
     }
     console.log(`[진단] 경쟁상품 수집 대상 ${out.size}개`);
   } catch (e) {
@@ -1709,9 +1711,9 @@ function tabLayout() {
   const otherSeasons = VIEWER_SEASONS.slice(1).map((x) => x.season);
   const rows = [
     ['guide', TAB_GUIDE_SHEET, '지금 보고 있는 안내 탭. 탭은 색으로 묶여 있어요: 주황=사람이 채우는 탭, 초록=지금 상태 보기, 파랑=쌓이는 기록, 숨김=코드 전용.'],
-    ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요. 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열부터 알림 볼 사이즈 체크.`],
+    ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요 (C열 상품명은 비워 두면 자동). 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열부터 알림 볼 사이즈 체크.`],
     ['input', '시즌설정', '시즌별 ON/OFF. ON(B열 체크)인 시즌의 상품만 수집해요. 새 시즌은 줄만 추가하면 돼요. A열 시즌 이름은 상품등록·경쟁상품의 시즌 값과 같아야 해요.'],
-    ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열(비교할 우리 상품)을 비워 두면 같은 무신사 카테고리의 우리 상품과 자동으로 묶고, 상품코드나 카테고리 코드(0으로 시작, 예 002007)를 넣으면 그대로 따라 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.`],
+    ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣거나 K열에서 우리 카테고리를 고르면(그 카테고리 우리 상품 전부) 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.`],
     ['view', S, `${S} 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수. 평일 9~18시 30분마다 갱신.`],
     ...otherSeasons.map((x) => ['view', x, `${x} 상품별 지금 판매 상태 (위와 같은 형식).`]),
     ['view', COMPARE_SHEET, `${KIND_COMP} 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.`],
@@ -1804,23 +1806,28 @@ async function writeCompareTab(sheets, competitors, items, info, detailOf, stamp
         v(x.buy30), v(x.day), v(s.purchaseTotal), v(x.final), v(x.rate), v(x.events), v(x.catName), v(x.rank),
         v(d.review?.count), v(d.review?.score), reason, `${stamp.date} ${stamp.time}`];
     };
-    // [수정56] 비교할 우리 상품: 적은 상품코드 + 적은 카테고리 코드의 우리 상품, 둘 다 비면 타사 상품과 같은 카테고리 우리 상품
-    const catsOf = (code) => { const c = detailOf(code)?.detail?.category || {}; return [c.code, c.d1Code, c.d2Code, c.d3Code].filter(Boolean).map(String); };
+    // [수정56] 비교할 우리 상품 = E열 상품코드 + K열에서 고른 카테고리의 우리 상품 전부 (자동 묶음은 안 함)
+    const catLabel = (code) => { const c = detailOf(code)?.detail?.category || {}; const a = c.d1Name || '', b = c.d2Name || c.name || ''; return a && b ? `${a} > ${b}` : (b || a); };
     const ourCodes = items.map((p) => String(p.code)).filter((x) => !competitors.has(x));
+    const ourCats = [...new Set(ourCodes.map(catLabel).filter(Boolean))].sort();
+    try { // K열 드롭다운 = 지금 우리 상품에 있는 카테고리 목록 (매 회차 갱신)
+      if (ourCats.length) {
+        const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets(properties(sheetId,title))' });
+        const sid = (meta.data.sheets || []).map((x) => x.properties).find((x) => x.title === COMP_SHEET)?.sheetId;
+        if (sid !== undefined) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SPREADSHEET_ID, requestBody: { requests: [
+          { setDataValidation: { range: { sheetId: sid, startRowIndex: 1, endRowIndex: 1000, startColumnIndex: 10, endColumnIndex: 11 }, rule: { condition: { type: 'ONE_OF_LIST', values: ourCats.slice(0, 500).map((v) => ({ userEnteredValue: v })) }, showCustomUi: true, strict: false } } },
+        ] } });
+      }
+    } catch (e) { console.warn(`[경고] 경쟁상품 카테고리 드롭다운 실패: ${e.message}`); }
     const values = [COMPARE_HEADER];
     let g = 0;
     for (const [code, c] of competitors) {
       g++;
       if (values.length > 1) values.push(COMPARE_HEADER.map(() => ''));
-      let oursList = [...(c.compare || [])];
-      let how = '';
-      if ((c.compareCats || []).length) { oursList.push(...ourCodes.filter((x) => catsOf(x).some((k) => c.compareCats.includes(k)))); how = '카테고리 지정'; }
-      if (!(c.compare || []).length && !(c.compareCats || []).length) {
-        const mine = detailOf(code)?.detail?.category?.code;
-        if (mine) { oursList = ourCodes.filter((x) => detailOf(x)?.detail?.category?.code === mine); how = '같은 카테고리 자동'; }
-      }
-      oursList = [...new Set(oursList)];
-      for (const ours of oursList) values.push(rowFor(g, ours, KIND_OURS, how));
+      const cats = c.compareCats || [];
+      const byCat = cats.length ? ourCodes.filter((x) => { const l = catLabel(x); return cats.some((k) => k === l || l.endsWith(`> ${k}`)); }) : [];
+      const oursList = [...new Set([...(c.compare || []), ...byCat])];
+      for (const ours of oursList) values.push(rowFor(g, ours, KIND_OURS, byCat.includes(ours) && !(c.compare || []).includes(ours) ? `카테고리: ${catLabel(ours)}` : ''));
       const r = rowFor(g, code, KIND_COMP, c.reason || '');
       if (!r[2]) r[2] = c.brand || '';
       if (!r[4]) r[4] = c.name || '';
@@ -2200,6 +2207,8 @@ for(const [sheetName,col,start,end] of [[NAMES.registry,3,1,Math.max(2,rows.leng
 }
 
 const optionCellWrites=[];
+// [수정57] 상품등록 C열(상품명)이 비어 있으면 크롬 수집의 무신사 상품명으로 채움 (사람이 적은 이름은 그대로)
+for(const r of productRows){const cur=fetched.get(r.goodsNo);if(r.goodsNo&&!r.enteredName&&cur&&!cur.error&&cur.name&&cur.name!==r.goodsNo){optionCellWrites.push({range:`'${NAMES.registry}'!C${r.index+2}`,values:[[cur.name]]});r.enteredName=cur.name;}}
 for(const r of candidate)if(r.raw[3]===undefined||r.raw[3]==='')optionCellWrites.push({range:`'${NAMES.registry}'!D${r.index+2}`,values:[[false]]});
 // 기존 시즌설정에 ON/OFF 텍스트가 있으면 체크박스 표시를 위해 TRUE/FALSE로 변환.
 for(let i=0;i<seasonRows.length;i++)if(SEASON_RE.test(String(seasonRows[i][0]||'').trim())){
