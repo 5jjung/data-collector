@@ -124,7 +124,10 @@ async function loadViewerSeasons(sheets) {
   } catch (e) { console.warn(`[경고] 시즌설정 읽기 실패 → 기본값(26FW)으로 수집: ${e.message}`); }
   console.log(`[진단] 수집 시즌: ${VIEWER_SEASONS.map((x) => `${x.season}(${x.tags.join(',')})`).join(' / ')}`);
 }
-const listingUrl = (tag) => `https://www.musinsa.com/brand/codegraphy/products?tag=${tag}&gf=A`;
+// [수정51] 2026-12-10: 같은 코드를 다른 브랜드(키뮤어 등) 저장소에서도 쓰도록 브랜드는 환경변수로.
+//   BRAND_SLUG = 무신사 브랜드 주소의 영문 이름 (musinsa.com/brand/○○○), BRAND_LABEL = 시트·슬랙에 쓰는 이름
+const BRAND_SLUG = (process.env.BRAND_SLUG || 'codegraphy').trim();
+const listingUrl = (tag) => `https://www.musinsa.com/brand/${BRAND_SLUG}/products?tag=${tag}&gf=A`;
 const SPREADSHEET_ID = process.env.VIEWER_SPREADSHEET_ID;
 // [수정20] 탭 이름 정리 (2026-12-09): 'XXFW좋아요_현황' → 'XXFW_30분기록' (옛 탭은 ensureViewerHistoryTab이 이름만 바꿈)
 const SHEET_NAME = '26FW_30분기록';   // 26FW 30분 기록 (옛 이름 26FW좋아요_현황, 그 전엔 시트1)
@@ -184,7 +187,7 @@ function withMusinsaEvents(promoText, d) {
   return [...new Set(all)].join('·');
 }
 // [수정38] '구분' 칸 값: 당사 = 코드그라피, 경쟁 = 타사브랜드 (예전 값 우리/경쟁은 relabelKinds가 바꿈)
-const KIND_OURS = '코드그라피';
+const KIND_OURS = (process.env.BRAND_LABEL || '코드그라피').trim(); // [수정51]
 const KIND_COMP = '타사브랜드';
 async function relabelKinds(sheets) {
   const map = { '우리': KIND_OURS, '경쟁': KIND_COMP };
@@ -220,7 +223,7 @@ const VIEWER_THRESHOLD = 50;             // 보는인원 알림 기준
 const LIKE_SPIKE_THRESHOLD = 10;         // 30분간 좋아요가 이만큼 늘면 별도 알림
 const MISSING_KEEP_DAYS = 30;            // 이 기간 넘게 안 돌아오면 추적 목록에서 제거
 const DROP_GUARD_RATIO = 0.2;            // 상품 수가 직전 대비 이 비율 넘게 줄면 품절 판정 건너뜀
-const BRAND_LABEL = '코드그라피';
+const BRAND_LABEL = KIND_OURS; // [수정51] 환경변수 BRAND_LABEL
 const LIKE_API = 'https://like.musinsa.com/like/api/v2/liketypes/goods/counts';
 const LIKE_CHUNK = 30;                   // 좋아요 API 한 번에 물어볼 상품 수
 // ================
@@ -1680,7 +1683,7 @@ function tabGuideRows() {
     ['경쟁상품', '사람이 입력', '타사 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣으면 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.', '보임'],
     ['경쟁_비교', '자동 기록', '타사 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.', '보임'],
     ['26FW', '자동 기록', '시즌 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수 현황. 평일 9~18시 30분마다 갱신.', '보임'],
-    ['26FW_30분기록', '자동 기록', `30분마다 상품별 한 줄: 보는 사람 · 좋아요 · 구분(코드그라피/타사브랜드) · 판매 상태 · 누적 구매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리/순위 · 행사 · 대/중/소분류 · 브랜드 · 구매 증가(직전 대비). 이 탭에는 최근 ${TRIM_LOG_DAYS}일만 남고, 전체 기록은 '${raw}' 파일에 쌓여요.`, '보임'],
+    ['26FW_30분기록', '자동 기록', `30분마다 상품별 한 줄: 보는 사람 · 좋아요 · 구분(${KIND_OURS}/${KIND_COMP}) · 판매 상태 · 누적 구매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리/순위 · 행사 · 대/중/소분류 · 브랜드 · 구매 증가(직전 대비). 이 탭에는 최근 ${TRIM_LOG_DAYS}일만 남고, 전체 기록은 '${raw}' 파일에 쌓여요.`, '보임'],
     ['일별_판매조회', '자동 기록', '상품·날짜별 한 줄: 누적 구매/조회 · 하루 판매/조회 · 가격 · 딱지 · 리뷰 · 배송 · 카테고리 순위 · 행사 · 구분 · 분류 · 브랜드 · 보는 사람 최대 · 하루 끝 좋아요 · 품절 칸 수/잰 칸 수. 같은 날은 30분마다 덮어씀. 0=숨김, 처음 보이는 날=공개.', '보임'],
     ['행사 체크', '자동 기록', '무신사 행사 딱지(결산 빅세일 등)가 상품에 붙은 시각과 사라진 시각. 메모에 사유. 사람이 고칠 칸 없음.', '보임'],
     ['품절_알림기록', '자동 기록', '품절 · 재입고 · 판매 재개 · 삭제 같은 변동이 생겼을 때만 한 줄씩 추가되는 기록.', '보임'],
@@ -1875,7 +1878,8 @@ const STOCK_CONFIG = Object.freeze({
 });
 const NAMES = {legacyProducts:'품절_상품목록',legacySettings:'품절_설정',log:'품절_알림기록',state:'품절_상태저장',seasons:'시즌설정',owners:'담당자 관리',registry:'상품등록',pending:'품절_대기알림',history:'통합이력'};
 const REG_HEADER=['시즌','상품번호','상품명','감시 ON/OFF','URL'];
-const SOURCE_SHEET_ID='1TJJhGn4IQzA0uYnoeHJhJdlJGrjn6T2uxJZrtUbotgo';
+// [수정51] 옛 품절 상품목록에서 상품등록으로 가져오기 (코드그라피 전용). 다른 브랜드는 STOCK_SOURCE_SHEET_ID=none
+const SOURCE_SHEET_ID=(()=>{const v=(process.env.STOCK_SOURCE_SHEET_ID??'1TJJhGn4IQzA0uYnoeHJhJdlJGrjn6T2uxJZrtUbotgo').trim();return /^(none|off|)$/i.test(v)?'':v;})();
 const SOURCE_GID=1547145187;
 const IMPORT_SEASON='26FW';
 const SEASON_HEADER=['시즌','감시 ON/OFF','설명'];
@@ -1977,12 +1981,13 @@ const remindMs=Infinity;
 const urgentOpen=changeOpen&&kst.hour===STOCK_CONFIG.urgentHour&&kst.minute<STOCK_CONFIG.urgentWindowMinutes;
 // 원본 문서에서 gid로 정확한 탭을 찾아 읽는다. 원본 문서는 수정하지 않는다.
 // 원본 상품번호는 URL / 숫자 / HYPERLINK 문자열 중 어느 형식이어도 숫자만 추출한다.
+const parseNo=v=>{const x=String(v??'').trim();const m=x.match(/(?:musinsa\.com\/(?:products|app\/goods)\/|goodsNo[=:]|^)(\d{5,})(?!\d)/i);return m?m[1]:null;};
+if(SOURCE_SHEET_ID){ // [수정51]
 const sourceMeta=await sheets.spreadsheets.get({spreadsheetId:SOURCE_SHEET_ID,fields:'sheets(properties(sheetId,title))'});
 const sourceTab=(sourceMeta.data.sheets||[]).find(x=>x.properties.sheetId===SOURCE_GID)?.properties.title;
 if(!sourceTab)throw Error(`원본 상품목록 gid ${SOURCE_GID}를 찾을 수 없습니다.`);
 const sourceValues=(await sheets.spreadsheets.values.get({spreadsheetId:SOURCE_SHEET_ID,range:`'${sourceTab.replace(/'/g,"''")}'!A1:Z`,valueRenderOption:'FORMATTED_VALUE'})).data.values||[];
 const existingRegistry=await read(`'${NAMES.registry}'!A2:E`);
-const parseNo=v=>{const x=String(v??'').trim();const m=x.match(/(?:musinsa\.com\/(?:products|app\/goods)\/|goodsNo[=:]|^)(\d{5,})(?!\d)/i);return m?m[1]:null;};
 const seen=new Set(existingRegistry.map(r=>parseNo(r[1])).filter(Boolean));
 const incoming=[];
 for(const row of sourceValues.slice(1)){
@@ -1997,6 +2002,7 @@ if(incoming.length){
   await sheets.spreadsheets.values.update({spreadsheetId:ID,range:`'${NAMES.registry}'!A${existingRegistry.length+2}`,valueInputOption:'USER_ENTERED',requestBody:{values:incoming}});
 }
 console.log(`원본 상품목록 읽기 성공: 신규 ${incoming.length}개 등록 (기본 감시 OFF)`);
+} // [수정51]
 // 이미 등록된 상품에도 URL 수식을 채우되 기존 사용자 입력은 덮어쓰지 않는다.
 const currentRegistry=await read(`'${NAMES.registry}'!A2:E`);
 const urlUpdates=[];
