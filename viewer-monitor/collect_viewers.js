@@ -1268,7 +1268,8 @@ async function main() {
     for (const [code, v] of daySales || []) if (alertInfo.has(code)) alertInfo.get(code).day = v;
     await mirrorSalesToRaw(sheets, VIEWER_SEASONS[0].season, daySales.rows, stamp.date); } // [수정44]
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
-  await writeCompareTab(sheets, competitors, [...all, ...extras], alertInfo, detailOf, stamp); // [수정45]
+  const compGroups = await writeCompareTab(sheets, competitors, [...all, ...extras], alertInfo, detailOf, stamp); // [수정45]
+  await competitorSlack(sheets, competitors, compGroups, [...all, ...extras], alertInfo, detailOf, stamp); // [수정61]
   await updateTabGuide(sheets); // [수정46]
   // [수정29] 무신사 행사 딱지 시작·종료 시각 → '우리행사' 탭
   try {
@@ -1714,7 +1715,7 @@ function tabLayout() {
     ['guide', TAB_GUIDE_SHEET, '지금 보고 있는 안내 탭. 탭은 색으로 묶여 있어요: 주황=사람이 채우는 탭, 초록=지금 상태 보기, 파랑=쌓이는 기록, 숨김=코드 전용.'],
     ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요 (C열 상품명은 비워 두면 자동). 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열 체크 = 재고 5개 이하 알림, 시간 제한 없이 바로 (예약발송 상품은 비워 두기). G열부터 알림 볼 사이즈 체크.`],
     ['input', '시즌설정', '시즌별 ON/OFF. ON(B열 체크)인 시즌의 상품만 수집해요. 새 시즌은 줄만 추가하면 돼요. A열 시즌 이름은 상품등록·경쟁상품의 시즌 값과 같아야 해요.'],
-    ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드나 글자(예: 코트 → 이름·카테고리에 '코트'가 들어간 우리 상품 전부)를 넣거나 K열에서 우리 카테고리를 고르면(그 카테고리 우리 상품 전부) 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.`],
+    ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드나 글자(예: 코트 → 이름·카테고리에 '코트'가 들어간 우리 상품 전부)를 넣거나 K열에서 우리 카테고리를 고르면(그 카테고리 우리 상품 전부) 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. ${COMPETITOR_SLACK ? '슬랙: 가격·할인·행사·30분 판매 급등·품절이 바뀌면 바로, 매일 오전 9시 하루 요약.' : '슬랙 알림은 없어요.'}`],
     ['view', S, `${S} 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수. 평일 9~18시 30분마다 갱신.`],
     ...otherSeasons.map((x) => ['view', x, `${x} 상품별 지금 판매 상태 (위와 같은 형식).`]),
     ['view', COMPARE_SHEET, `${KIND_COMP} 상품과 비교할 우리 상품을 묶어 보는 사람 · 좋아요 · 30분/오늘 판매 · 가격 · 행사 · 카테고리 순위 · 리뷰를 나란히. 30분마다 새로 씀.`],
@@ -1730,6 +1731,7 @@ function tabLayout() {
     ['code', MISSING_SHEET, '목록에서 사라진 상품. 비어 있으면 정상.'],
     ['code', '품절_상태저장', '상품별 직전 품절 상태 (다음 확인 때 비교용).'],
     ['code', '품절_대기알림', '알림 시간 밖에 생긴 품절 변동을 잠깐 모아 두는 곳.'],
+    ...(COMPETITOR_SLACK ? [['code', COMP_STATE_SHEET, '경쟁 상품의 직전 가격·할인·행사·품절 상태와 하루 요약 보낸 날짜 (변화 알림 비교용).']] : []),
   ];
   return { rows, raw };
 }
@@ -1797,8 +1799,9 @@ const COMPARE_SHEET = '경쟁_비교';
 const COMPARE_HEADER = ['묶음', '구분', '브랜드', '상품코드', '상품명', '보는 사람', '좋아요', '30분 판매', '오늘 판매', '누적 구매수',
   '최종가', '할인율', '행사', '카테고리', '카테고리 순위', '리뷰수', '평점', '보는 이유', '갱신'];
 async function writeCompareTab(sheets, competitors, items, info, detailOf, stamp) {
+  const groups = new Map(); // [수정61] 경쟁 코드 → { ours: 우리 상품코드 목록, why: 묶은 이유 }
   try {
-    if (!competitors.size) return;
+    if (!competitors.size) return groups;
     const itemOf = new Map(items.map((p) => [String(p.code), p]));
     const v = (x) => (x === null || x === undefined ? '' : x);
     const rowFor = (group, code, kind, reason) => {
@@ -1831,6 +1834,7 @@ async function writeCompareTab(sheets, competitors, items, info, detailOf, stamp
       const textOf = (x) => { const d = detailOf(x)?.detail || {}, k = d.category || {}; return [itemOf.get(x)?.name, d.goodsNm, catLabel(x), k.d3Name].filter(Boolean).join(' '); };
       const byWord = words.length ? ourCodes.filter((x) => { const t = textOf(x); return words.some((w) => t.includes(w)); }) : [];
       const oursList = [...new Set([...(c.compare || []), ...byCat, ...byWord])];
+      groups.set(code, { ours: oursList, why: [(c.compare || []).length ? '상품코드' : '', ...cats, ...words].filter(Boolean).join(', ') });
       for (const ours of oursList) {
         const why = (c.compare || []).includes(ours) ? '' : byCat.includes(ours) ? `카테고리: ${catLabel(ours)}` : `키워드: ${words.filter((w) => textOf(ours).includes(w)).join(', ')}`;
         values.push(rowFor(g, ours, KIND_OURS, why));
@@ -1845,6 +1849,111 @@ async function writeCompareTab(sheets, competitors, items, info, detailOf, stamp
     console.log(`   -> '${COMPARE_SHEET}' 탭: 타사 ${competitors.size}개 묶음 갱신`);
   } catch (e) {
     console.warn(`[경고] '${COMPARE_SHEET}' 쓰기 실패: ${e.message}`);
+  }
+  return groups;
+}
+
+// [수정61] 경쟁 상품 슬랙 (사용자 결정 '둘 다'): ① 바뀔 때 바로 알림 ② 매일 오전 9시 하루 요약.
+//   env COMPETITOR_SLACK=on 인 브랜드만 (키뮤어). 상태는 숨김 탭 '경쟁_알림상태' A1에 JSON으로.
+//   첫 실행은 기준만 저장(알림 없음). 이번 회차에 크롬 데이터가 없는 상품은 비교 안 함(직전 값 유지).
+const COMPETITOR_SLACK = (process.env.COMPETITOR_SLACK || 'off').trim().toLowerCase() === 'on';
+const COMP_STATE_SHEET = '경쟁_알림상태';
+const COMP_SALES_SPIKE = Number(process.env.COMP_SALES_SPIKE || SALES_SPIKE_THRESHOLD);
+const COMP_SUMMARY_MIN = 9 * 60; // 오전 9시 이후 첫 회차에 하루 한 번
+async function competitorSlack(sheets, competitors, groups, items, info, detailOf, stamp) {
+  if (!COMPETITOR_SLACK || !competitors.size) return;
+  try {
+    await ensureSheets(sheets, [COMP_STATE_SHEET]);
+    const cell = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_STATE_SHEET}'!A1` })).data.values?.[0]?.[0];
+    let state = null;
+    try { state = cell ? JSON.parse(cell) : null; } catch { state = null; }
+    const first = !state;
+    state = state || { summaryDate: '', items: {} };
+    const itemOf = new Map(items.map((p) => [String(p.code), p]));
+    const nameOf = (code) => { const c = competitors.get(code) || {}, d = detailOf(code)?.detail || {}; return itemOf.get(code)?.name || d.goodsNm || c.name || code; };
+    const brandOf = (code) => { const c = competitors.get(code) || {}, d = detailOf(code)?.detail || {}; return d.brand?.name || c.brand || ''; };
+    const won = (n) => `${Number(n).toLocaleString('ko-KR')}원`;
+    const evList = (t) => String(t || '').split(/\s*[,\/·]\s*/).map((x) => x.trim()).filter(Boolean);
+    const head = (code) => `${brandOf(code) ? `${brandOf(code)} · ` : ''}*<${productUrl(code)}|${nameOf(code)}>*`;
+
+    // ① 변화 알림
+    const changes = [];
+    for (const code of competitors.keys()) {
+      const st = detailOf(code);
+      if (!st) continue;
+      const d = st.detail, x = info.get(code) || {};
+      const cur = { final: x.final ?? null, rate: x.rate ?? null, events: evList(x.events), soldOut: d.goodsSaleType !== 'SALE' || !!d.isOutOfStock };
+      const old = state.items[code];
+      state.items[code] = cur;
+      if (first || !old) continue;
+      const parts = [];
+      if (cur.final !== null && old.final !== null && cur.final !== old.final) {
+        const rateTxt = (cur.rate ?? 0) !== (old.rate ?? 0) ? ` (할인 ${old.rate ?? 0}% → ${cur.rate ?? 0}%)` : '';
+        parts.push(`💰 ${won(old.final)} → *${won(cur.final)}*${rateTxt}`);
+      }
+      const added = cur.events.filter((e) => !(old.events || []).includes(e)), ended = (old.events || []).filter((e) => !cur.events.includes(e));
+      if (added.length) parts.push(`🎉 새 행사: ${added.join(', ')}`);
+      if (ended.length) parts.push(`행사 끝: ${ended.join(', ')}`);
+      if (typeof x.buy30 === 'number' && x.buy30 >= COMP_SALES_SPIKE) parts.push(`🛒 30분 +${x.buy30}개`);
+      if (cur.soldOut && !old.soldOut) parts.push('🚨 전체 품절');
+      if (!cur.soldOut && old.soldOut) parts.push('✅ 판매 재개');
+      if (parts.length) changes.push(`${head(code)}\n      ${parts.join('  ·  ')}`);
+    }
+
+    // ② 하루 요약 (오전 9시 이후 첫 회차, 어제 '일별_판매조회' 기준)
+    let summary = '';
+    const { minutes } = kstClock(currentTime());
+    if (!first && minutes >= COMP_SUMMARY_MIN && state.summaryDate !== stamp.date) {
+      const y = new Date(`${stamp.date}T00:00:00Z`); y.setUTCDate(y.getUTCDate() - 1);
+      const yd = y.toISOString().slice(0, 10);
+      const rows = (await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${SALES_SHEET}'!A2:${SALES_LAST_COL}` })).data.values || [];
+      const day = new Map(rows.filter((r) => String(r[0]) === yd).map((r) => [String(r[1]), r]));
+      const col = (code, h) => { const r = day.get(code); return r ? (r[SALES_IX[h]] ?? '') : ''; };
+      const n = (v) => (v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v));
+      const lines = [];
+      let i = 0;
+      for (const code of competitors.keys()) {
+        i++;
+        const sold = col(code, '하루 판매'), view = n(col(code, '보는 사람 최대')), price = n(col(code, '최종가')), rate = n(col(code, '할인율'));
+        const ev = col(code, '행사'), rank = col(code, '카테고리 순위'), cat = col(code, '카테고리');
+        const bits = [];
+        bits.push(n(sold) !== null ? `어제 판매 *${n(sold)}개*` : `어제 판매 ${sold || '-'}`);
+        if (view !== null) bits.push(`보는 사람 최대 ${view}명`);
+        if (price !== null) bits.push(`${won(price)}${rate ? `(${rate}%)` : ''}`);
+        if (ev) bits.push(`🏷 ${ev}`);
+        if (rank !== '') bits.push(`${cat || '카테고리'} ${rank}위`);
+        let line = `${i}. ${head(code)}\n      ${bits.join('  ·  ')}`;
+        const g = groups.get(code);
+        if (g && g.ours.length) {
+          const ours = g.ours.map((c) => ({ c, v: n(col(c, '하루 판매')) }));
+          const sum = ours.reduce((a, o) => a + (o.v || 0), 0);
+          const top = ours.filter((o) => o.v).sort((a, b) => b.v - a.v).slice(0, 2).map((o) => `<${productUrl(o.c)}|${(itemOf.get(o.c)?.name || o.c).slice(0, 25)}> ${o.v}개`);
+          line += `\n      ↳ 우리 ${g.why ? `(${g.why}) ` : ''}${ours.length}개 어제 판매 합 ${sum}개${top.length ? ` · 많이 팔린 것: ${top.join(', ')}` : ''}`;
+        } else line += '\n      ↳ 묶인 우리 상품 없음 (경쟁상품 탭 E·K열)';
+        lines.push(line);
+      }
+      summary = `📊 ${BRAND_LABEL} 경쟁 상품 하루 요약 (${shortDate(yd)} 기준)\n\n${lines.join('\n')}\n_판매 숨김: 무신사가 누적 판매가 적으면 숫자를 0으로 숨겨서 셀 수 없어요._`;
+    }
+
+    const blocks = [];
+    if (changes.length) blocks.push(`⚔️ ${BRAND_LABEL} 경쟁 상품 변화 (${shortDate(stamp.date)} ${stamp.time})\n\n${changes.map((l, k) => `${k + 1}. ${l}`).join('\n')}`);
+    if (summary) blocks.push(summary);
+    let sent = true;
+    const webhookUrl = process.env.SLACK_WEBHOOK_URL;
+    if (blocks.length) {
+      const text = blocks.join('\n\n───────────────\n\n') + '\n\n' + runFooter();
+      if (DRY_RUN || !webhookUrl) console.log(`[경쟁 슬랙${DRY_RUN ? ' DRY-RUN' : ' · 웹훅 없음'}]\n${text}`);
+      else {
+        const res = await fetch(webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+        sent = res.ok;
+        console.log(sent ? `   -> 경쟁 상품 슬랙 발송 (변화 ${changes.length}건${summary ? ' + 하루 요약' : ''})` : `   [경고] 경쟁 상품 슬랙 실패 (status: ${res.status})`);
+      }
+    }
+    if (summary && sent) state.summaryDate = stamp.date;
+    if (first) { state.summaryDate = minutes >= COMP_SUMMARY_MIN ? stamp.date : ''; console.log('   -> 경쟁 상품 알림 기준 저장 (첫 실행이라 알림 없음)'); }
+    if (sent || first) await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: `'${COMP_STATE_SHEET}'!A1`, valueInputOption: 'RAW', requestBody: { values: [[JSON.stringify(state)]] } });
+  } catch (e) {
+    console.warn(`[경고] 경쟁 상품 슬랙 실패: ${e.message}`);
   }
 }
 
