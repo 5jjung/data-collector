@@ -126,7 +126,7 @@ async function loadViewerSeasons(sheets) {
 }
 // [수정51] 2026-12-10: 같은 코드를 다른 브랜드(키뮤어 등) 저장소에서도 쓰도록 브랜드는 환경변수로.
 //   BRAND_SLUG = 무신사 브랜드 주소의 영문 이름 (musinsa.com/brand/○○○), BRAND_LABEL = 시트·슬랙에 쓰는 이름
-const BRAND_SLUG = (process.env.BRAND_SLUG || 'codegraphy').trim();
+const BRAND_SLUG = process.env.BRAND_SLUG === undefined ? 'codegraphy' : process.env.BRAND_SLUG.trim(); // 설정은 했는데 비어 있으면 '' → 수집 중단(다른 브랜드 목록이 섞이지 않게)
 const listingUrl = (tag) => `https://www.musinsa.com/brand/${BRAND_SLUG}/products?tag=${tag}&gf=A`;
 const SPREADSHEET_ID = process.env.VIEWER_SPREADSHEET_ID;
 // [수정20] 탭 이름 정리 (2026-12-09): 'XXFW좋아요_현황' → 'XXFW_30분기록' (옛 탭은 ensureViewerHistoryTab이 이름만 바꿈)
@@ -1000,6 +1000,7 @@ async function main() {
   if (!SPREADSHEET_ID) throw new Error('VIEWER_SPREADSHEET_ID 환경변수가 없습니다.');
   if (!process.env.GOOGLE_SERVICE_ACCOUNT_JSON) throw new Error('GOOGLE_SERVICE_ACCOUNT_JSON 환경변수가 없습니다.');
 
+  if (!BRAND_SLUG) throw new Error('BRAND_SLUG(무신사 브랜드 주소 이름)가 비어 있어 보는 사람 수 수집을 건너뜁니다. 저장소 Variables에 넣어 주세요.'); // [수정51]
   const sheets = getSheets();
   await loadViewerSeasons(sheets); // [수정48]
   // [수정4] 설정된 시즌의 누적 탭도 없으면 만들기 (기존 탭은 그대로)
