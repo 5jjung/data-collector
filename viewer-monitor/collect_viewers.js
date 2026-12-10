@@ -1711,7 +1711,7 @@ function tabLayout() {
   const otherSeasons = VIEWER_SEASONS.slice(1).map((x) => x.season);
   const rows = [
     ['guide', TAB_GUIDE_SHEET, '지금 보고 있는 안내 탭. 탭은 색으로 묶여 있어요: 주황=사람이 채우는 탭, 초록=지금 상태 보기, 파랑=쌓이는 기록, 숨김=코드 전용.'],
-    ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요 (C열 상품명은 비워 두면 자동). 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열 체크 = 재고 5개 이하 알림 (예약발송 상품은 비워 두기). G열부터 알림 볼 사이즈 체크.`],
+    ['input', '상품등록', `감시할 ${KIND_OURS} 상품 목록. A열 시즌 · B열 상품코드만 넣으면 돼요 (C열 상품명은 비워 두면 자동). 시즌이 ON이면 모두 수집·기록. D열 체크 = 슬랙 알림 ON/OFF (끄면 알림만 빠지고 기록은 계속). F열 체크 = 재고 5개 이하 알림, 시간 제한 없이 바로 (예약발송 상품은 비워 두기). G열부터 알림 볼 사이즈 체크.`],
     ['input', '시즌설정', '시즌별 ON/OFF. ON(B열 체크)인 시즌의 상품만 수집해요. 새 시즌은 줄만 추가하면 돼요. A열 시즌 이름은 상품등록·경쟁상품의 시즌 값과 같아야 해요.'],
     ['input', COMP_SHEET, `${KIND_COMP} 상품. 주황 칸(상품코드·시즌)만 넣으면 브랜드·상품명·시작일은 자동. E열에 비교할 우리 상품코드를 넣거나 K열에서 우리 카테고리를 고르면(그 카테고리 우리 상품 전부) 경쟁_비교 탭에 나란히 보여요. H열 OFF면 수집 중지. 슬랙 알림은 없어요.`],
     ['view', S, `${S} 상품별 지금 판매 상태 · 품절 옵션 · 판매중 옵션 · 좋아요 · 보는 사람 수. 평일 9~18시 30분마다 갱신.`],
@@ -2299,14 +2299,14 @@ if(notify&&urgentOpen&&hasIssue&&merged.lastUrgentDate!==kst.date){
   urgents.push(line(`🚨 *15시 MD 최종 확인 필요* — ${summary}`));
   urgentGoods.push(g);
 }
-// [수정58] 재고 적음: F열 체크 + 알림 ON 상품만. 새로 LOW_STOCK개 이하가 된 사이즈만 한 번 알림. 시간 밖이면 다음 허용 시간에 알림.
+// [수정58] 재고 적음: F열 체크 + 알림 ON 상품만. 새로 LOW_STOCK개 이하가 된 사이즈만 한 번 알림. [수정59] 사용자 요청: 시간 제한 없이 바로 알림 (밤·주말 포함)
 {const lowOn=notify&&group.some(r=>r.raw[LOW_COL]===true||truth(r.raw[LOW_COL]));
  const curLow=merged.status==='SALE'?Object.entries(cur.remain||{}).filter(([k,q])=>merged.sizes[k]&&q>0&&q<=LOW_STOCK&&group.some(r=>watched(r.w,k))).map(([k])=>k):[];
  const oldLow=(old?.low||[]).filter(k=>curLow.includes(k));
  if(!lowOn)merged.low=[];
  else{const fresh=curLow.filter(k=>!oldLow.includes(k));
-   if(fresh.length&&changeOpen){const msg=`📦 재고 ${LOW_STOCK}개 이하 — `+fresh.map(k=>`${k} ${cur.remain[k]}개`).join(' · ');lowAlerts.push(line(msg));lowGoods.push([g,oldLow]);logs.push([stamp,'재고 적음',merged.name,msg,url(g)]);merged.low=curLow;}
-   else merged.low=changeOpen?curLow:oldLow;}}
+   if(fresh.length){const msg=`📦 재고 ${LOW_STOCK}개 이하 — `+fresh.map(k=>`${k} ${cur.remain[k]}개`).join(' · ');lowAlerts.push(line(msg));lowGoods.push([g,oldLow]);logs.push([stamp,'재고 적음',merged.name,msg,url(g)]);merged.low=curLow;}
+   else merged.low=curLow;}}
 nextState.set(g,{old:merged,cache:cur.cache});for(const r of group){const keys=Object.keys(merged.sizes||{}).filter(k=>watched(r.w,k));const sold=merged.status==='GONE'?[]:keys.filter(k=>!merged.sizes[k]);const available=merged.status==='GONE'?[]:keys.filter(k=>merged.sizes[k]);const status=merged.status==='SALE'&&sold.length?'사이즈 품절':ko[merged.status]||merged.status;r.out=[merged.name,(merged.status==='SALE'&&!sold.length?'✅ ':'🚫 ')+status,sold.join(', '),available.join(', '),merged.issueSince?fmt(new Date(merged.issueSince)):'',merged.lastAlert?fmt(new Date(merged.lastAlert)):'',stamp];}}
 // 좋아요_현황 스냅샷에서 최근 수집값 읽기 (기록 탭은 절대 초기화하지 않음).
 const snapshotRows=await read("'좋아요_현황'!A2:J");
@@ -2367,11 +2367,11 @@ for(const season of allSeasons){
 // 상태 저장은 Slack 긴급 알림 전송 결과를 반영한 후 수행한다.
 const webhook=process.env.SLACK_WEBHOOK_STOCK||process.env.SLACK_WEBHOOK_URL||'';
 // 품절 슬랙 보내기. 30줄씩 나눠서 보냄. 성공하면 true.
-async function send(title,lines){
+async function send(title,lines,anytime=false){ // [수정59] anytime=true면 시간 제한 없이 (재고 5개 이하 알림만)
   if(!lines.length)return true;
   // [수정12] 마지막 안전장치: 어떤 경로로 호출되든 품절 허용 시간이 아니면 절대 보내지 않음.
   //   false를 돌려주면 대기열(pending)은 지워지지 않고 다음 평일 업무시간까지 남습니다.
-  if(!alertAllowed(currentTime())){console.warn(`[차단] 품절 알림 시간 아님 → 미발송: ${title}`);return false;}
+  if(!anytime&&!alertAllowed(currentTime())){console.warn(`[차단] 품절 알림 시간 아님 → 미발송: ${title}`);return false;}
   if(DRY_RUN){console.log(`[DRY-RUN] 품절 채널로 보냈을 메시지:\n${title}\n${lines.join('\n')}\n${runFooter()}`);return true;}
   if(!webhook){console.warn('Slack Webhook 없음: 알림 미발송');return false;}
   for(let i=0;i<lines.length;i+=30){
@@ -2388,7 +2388,7 @@ async function send(title,lines){
 let delivered=[];if(changeOpen&&pending.length){const held=pending.map(x=>x.line);if(await send(`🌙 *알림 시간 외 변동* (${pending.length}건)`,held)){delivered=pending;pending=[];}}
 await send(`🔔 *무신사 상품 변동* (${alerts.length}건)`,alerts);
 // [수정58] 재고 적음 알림. 못 보내면 다음 회차에 다시 알리도록 이전 값으로 되돌림
-if(lowAlerts.length&&!(await send(`📦 *재고 ${LOW_STOCK}개 이하* (${lowAlerts.length}건)`,lowAlerts))){for(const [g,prev] of lowGoods){const item=nextState.get(g);if(item?.old)item.old.low=prev;}}await send(`⏰ *아직 해결 안 된 상품* (${reminders.length}건)`,reminders);
+if(lowAlerts.length&&!(await send(`📦 *재고 ${LOW_STOCK}개 이하* (${lowAlerts.length}건)`,lowAlerts,true))){for(const [g,prev] of lowGoods){const item=nextState.get(g);if(item?.old)item.old.low=prev;}}await send(`⏰ *아직 해결 안 된 상품* (${reminders.length}건)`,reminders);
 const urgentDelivered=await send(`🚨 *15:00 MD 승인/조치 최종 확인* (${urgents.length}건)`,urgents);
 if(urgentDelivered&&urgents.length){for(const g of urgentGoods){const item=nextState.get(g);if(item?.old)item.old.lastUrgentDate=kst.date;}
   const urgentLog=urgentGoods.map(g=>[stamp,'15시 긴급 점검',nextState.get(g)?.old?.name||g,'미해결 상태 MD 확인 요청',url(g)]);logs.push(...urgentLog);
