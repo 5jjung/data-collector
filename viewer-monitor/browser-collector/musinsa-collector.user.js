@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         무신사 보는사람수·품절 크롬 수집기 (코드그라피)
 // @namespace    codegraphy-musinsa-monitor
-// @version      1.3.1
+// @version      1.3.2
 // @description  열어 둔 무신사 탭에서 30분마다 보는 사람 수·판매 상태·옵션 재고·누적 구매/조회 수·가격/카테고리/리뷰/배송을 확인해 구글 시트로 보냅니다.
 // @match        https://www.musinsa.com/*
 // @grant        GM_xmlhttpRequest
@@ -228,7 +228,7 @@
         optionValueNos: live.flatMap((x) => x.optionValueNos),
       });
       if (ir.status !== 200) return { error: `재고 ${ir.status || ir.err}` };
-      inventory = (parse(ir.text)?.data || []).map((x) => ({ productVariantId: x.productVariantId, outOfStock: x.outOfStock }));
+      inventory = (parse(ir.text)?.data || []).map((x) => ({ productVariantId: x.productVariantId, outOfStock: x.outOfStock, remainQuantity: typeof x.remainQuantity === "number" ? x.remainQuantity : null })); // [1.3.2] 남은 수량
     }
     return { detail, options: items, inventory };
   }
