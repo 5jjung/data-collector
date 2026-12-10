@@ -1968,6 +1968,10 @@ const SEASON_RE=/^\d{2}(SS|FW)$/;
 const BASE_SEASON_HEADER=['상품번호','상품명','감시 여부','판매 상태','품절 옵션','판매중 옵션','문제 발생 시각','마지막 알림','마지막 확인','현재 좋아요','직전 좋아요','좋아요 증감','오늘 좋아요 증가','최근 보는 사람 수','좋아요 마지막 확인 시각'];
 const SEASON_LOG_HEADER=['시각','종류','상품번호','상품명','내용','상품 URL'];
 const OPTION_START=5; // 상품등록 F열부터 실제 옵션명 헤더를 동적으로 추가 (E열 URL)
+// [수정55] 옵션 칸 방식. full(기본·코드그라피) = 옵션 이름 그대로 한 칸씩.
+//   size(키뮤어) = 한 상품에 색이 여러 개라 "블랙 / M", "카멜_L"처럼 옵션이 많아서 사이즈만 칸으로 씀 (M 칸 체크 = 모든 색의 M 감시)
+const OPTION_COLUMN_MODE=(process.env.OPTION_COLUMN_MODE||'full').trim().toLowerCase();
+const colKey=(opt)=>{if(OPTION_COLUMN_MODE!=='size')return String(opt);let t=String(opt).split('/').pop().trim();if(t.includes('_'))t=t.split('_').pop().trim();return t||String(opt);};
 const STATE_HEADER=['상품번호','이전 상태 JSON','옵션 캐시 JSON','업데이트 시각'];
 const LOG_HEADER=['시각','종류','상품명','내용','URL'];
 const TZ='Asia/Seoul';
@@ -2135,7 +2139,22 @@ await ensureHeader(NAMES.history,['시각','시즌','종류','상품번호','상
 // 상품등록: 옵션은 상품 API가 제공한 실제 옵션명으로만 열을 추가한다.
 // 옵션별 체크는 기본 TRUE로 초기화하고, 사용자가 해제하면 이후 자동 실행에서 유지한다.
 let optionHeaders=(await read(`'${NAMES.registry}'!F1:ZZ1`))[0]||[];
-const optionColumn=new Map(optionHeaders.map((v,i)=>[String(v),OPTION_START+i]).filter(x=>x[0]));
+let optionColumn=new Map(optionHeaders.map((v,i)=>[String(v),OPTION_START+i]).filter(x=>x[0]));
+// [수정55] size 방식인데 예전 '색+사이즈' 칸이 있으면, 사람이 해제한 칸(FALSE)이 없을 때만 옵션 칸을 비우고 사이즈 칸으로 다시 만듦
+if(OPTION_COLUMN_MODE==='size'&&optionHeaders.some(h=>String(h).trim()&&colKey(h)!==String(h))){
+  const touched=rows.some(r=>r.slice(OPTION_START).some(v=>v===false||String(v).toUpperCase()==='FALSE'));
+  if(touched)console.warn('[경고] 상품등록 옵션 칸에 해제한 체크가 있어 사이즈 칸으로 바꾸지 않았어요. F열부터 옵션 칸을 지우면 다음 회차에 사이즈 칸으로 다시 만들어요.');
+  else{
+    await sheets.spreadsheets.values.clear({spreadsheetId:ID,range:`'${NAMES.registry}'!F1:ZZ`});
+    await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:[{setDataValidation:{range:{sheetId:byName.get(NAMES.registry),startRowIndex:0,startColumnIndex:OPTION_START}}}]}});
+    for(const r of rows)r.length=Math.min(r.length,OPTION_START);
+    optionHeaders=[];optionColumn=new Map();
+    console.log('   -> 상품등록 옵션 칸을 사이즈 칸으로 바꿈 (색+사이즈 칸 정리)');
+  }
+}
+// [수정55] 칸이 모자라면 오른쪽에 칸 추가 (새 시트는 Z열까지라 AA 이후에 쓰면 400 오류)
+let regColCount=null;
+const ensureRegCols=async(need)=>{if(regColCount===null){const m=await sheets.spreadsheets.get({spreadsheetId:ID,fields:'sheets(properties(sheetId,gridProperties(columnCount)))'});regColCount=(m.data.sheets||[]).find(x=>x.properties.sheetId===byName.get(NAMES.registry))?.properties.gridProperties.columnCount||26;}if(need>regColCount){await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:[{appendDimension:{sheetId:byName.get(NAMES.registry),dimension:'COLUMNS',length:need-regColCount}}]}});regColCount=need;}};
 // [수정21] D열(감시 ON/OFF)은 이제 '슬랙 알림 ON/OFF'만 뜻함 (2026-12-09). 시즌 ON 상품은 D열과 상관없이 모두 조회·기록.
 const candidate=productRows.filter(r=>r.goodsNo&&seasonMap.get(r.season)===true);
 console.log('[진단] 시즌설정 26FW:', JSON.stringify({value:seasonMap.get('26FW'),raw:seasonRows.find(r=>String(r[0]).trim()==='26FW')}));
@@ -2149,9 +2168,10 @@ for(const g of [...new Set(candidate.map(r=>r.goodsNo))]){
   fetched.set(g,cur);
   console.log(`[진단] 옵션조회 ${g}: ${JSON.stringify({status:cur.status,error:cur.error||null,optionCount:Object.keys(cur.sizes||{}).length,options:Object.keys(cur.sizes||{}).slice(0,25)})}`);
   if(cur.error){console.warn(`상품 ${g} 조회 실패: ${cur.error}`);continue;}
-  for(const opt of Object.keys(cur.sizes||{}))if(!optionColumn.has(opt)){
+  for(const opt of [...new Set(Object.keys(cur.sizes||{}).map(colKey))])if(!optionColumn.has(opt)){
     const idx=OPTION_START+optionHeaders.length;
     if(idx>=702)throw Error('상품등록 옵션 컬럼이 ZZ를 초과했습니다.');
+    await ensureRegCols(idx+1); // [수정55]
     optionHeaders.push(opt);optionColumn.set(opt,idx);
     const col=(n)=>{let out='';for(n++;n;n=Math.floor((n-1)/26))out=String.fromCharCode(65+(n-1)%26)+out;return out;};
     await put(`'${NAMES.registry}'!${col(idx)}1`,[[opt]]);
@@ -2174,8 +2194,9 @@ for(let i=0;i<seasonRows.length;i++)if(SEASON_RE.test(String(seasonRows[i][0]||'
 for(let i=0;i<newSeasons.length;i++)optionCellWrites.push({range:`'${NAMES.seasons}'!B${seasonRows.length+i+2}`,values:[[false]]});
 
 for(const r of candidate){const cur=fetched.get(r.goodsNo);if(!cur||cur.error||cur.status==='GONE')continue;
+  const curCols=new Set(Object.keys(cur.sizes||{}).map(colKey)); // [수정55]
   for(const [opt,idx] of optionColumn){
-    if(opt in (cur.sizes||{}))continue;
+    if(curCols.has(opt))continue;
     // [수정11] 이 상품에 지금 없는 옵션 칸:
     //   예전에는 칸에 값(체크 해제 FALSE 등)이 있으면 지워버렸습니다.
     //   → 무신사 API가 잠깐 옵션을 빼먹으면 사용자가 해제한 체크가 사라지고,
@@ -2184,7 +2205,7 @@ for(const r of candidate){const cur=fetched.get(r.goodsNo);if(!cur||cur.error||c
     const cellValue=r.raw[idx];
     if(cellValue===undefined||cellValue==='')checkboxRequests.push({setDataValidation:{range:{sheetId:byName.get(NAMES.registry),startRowIndex:r.index+1,endRowIndex:r.index+2,startColumnIndex:idx,endColumnIndex:idx+1}}});
   }
-  for(const opt of Object.keys(cur.sizes||{})){
+  for(const opt of curCols){ // [수정55] 칸 하나에 체크박스 하나
     const idx=optionColumn.get(opt);const prev=r.raw[idx];
     const cellRow=r.index+1;
     checkboxRequests.push({setDataValidation:{range:{sheetId:byName.get(NAMES.registry),startRowIndex:cellRow,endRowIndex:cellRow+1,startColumnIndex:idx,endColumnIndex:idx+1},rule:{condition:{type:'BOOLEAN'},strict:true,showCustomUi:true}}});
@@ -2194,7 +2215,7 @@ for(const r of candidate){const cur=fetched.get(r.goodsNo);if(!cur||cur.error||c
 for(let i=0;i<checkboxRequests.length;i+=100)await sheets.spreadsheets.batchUpdate({spreadsheetId:ID,requestBody:{requests:checkboxRequests.slice(i,i+100)}});
 for(let i=0;i<optionCellWrites.length;i+=100)await sheets.spreadsheets.values.batchUpdate({spreadsheetId:ID,requestBody:{valueInputOption:'RAW',data:optionCellWrites.slice(i,i+100)}});
 // 시즌 OFF 또는 상품 OFF면 감시 중단. 사이즈는 실제 옵션 중 체크된 항목만 감시.
-for(const r of productRows){const cur=fetched.get(r.goodsNo);r.w={only:[],skip:[]};if(cur&&!cur.error){for(const opt of Object.keys(cur.sizes||{})){const idx=optionColumn.get(opt);const v=r.raw[idx];if(v===false||String(v).toUpperCase()==='FALSE')r.w.skip.push(opt.toLowerCase());else r.w.only.push(opt.toLowerCase());}if(Object.keys(cur.sizes||{}).length&&!r.w.only.length)r.w.only=['__NO_OPTIONS_SELECTED__'];}}
+for(const r of productRows){const cur=fetched.get(r.goodsNo);r.w={only:[],skip:[]};if(cur&&!cur.error){for(const opt of Object.keys(cur.sizes||{})){const idx=optionColumn.get(colKey(opt));const v=r.raw[idx];if(v===false||String(v).toUpperCase()==='FALSE')r.w.skip.push(opt.toLowerCase());else r.w.only.push(opt.toLowerCase());}if(Object.keys(cur.sizes||{}).length&&!r.w.only.length)r.w.only=['__NO_OPTIONS_SELECTED__'];}}
 // [수정21] grouped = 시즌 ON 상품 전체 (조회·상태저장·기록 대상). alertOn = 그중 D열 ON (슬랙 알림 대상).
 const grouped=new Map();for(const r of productRows){if(r.goodsNo&&seasonMap.get(r.season)===true){if(!grouped.has(r.goodsNo))grouped.set(r.goodsNo,[]);grouped.get(r.goodsNo).push(r);}}
 const alertOn=new Set([...grouped].filter(([g,group])=>group.some(r=>r.enabled)).map(([g])=>g)); // [수정21]
