@@ -1740,8 +1740,8 @@ function tabGuideRows() {
   out.push(['※', '', `탭 맨 위에 줄을 넣지 마세요 (코드가 1행을 제목줄로 읽어요). 숨김 탭은 지우거나 이름을 바꾸지 마세요. 전체 기록 원본: 드라이브의 '${raw}' (시즌마다 자동 생성). 이 안내와 탭 순서·색은 코드가 30분마다 다시 맞춰요.`, '']);
   return out;
 }
-// [수정54] 탭 순서·색·숨김 정리 + 탭_안내 서식. 빈 '시트1'은 지움. TAB_LAYOUT=off 면 안 함.
-const TAB_LAYOUT = (process.env.TAB_LAYOUT || 'off').trim().toLowerCase();
+// [수정54] 탭 순서·색·숨김 정리 + 탭_안내 서식. 빈 '시트1'은 지움. TAB_LAYOUT=off 면 안 함 (기본 on).
+const TAB_LAYOUT = (process.env.TAB_LAYOUT || 'on').trim().toLowerCase(); // [수정54-보완] 코드그라피도 기본 켬
 async function arrangeTabs(sheets) {
   if (TAB_LAYOUT !== 'on') return;
   try {
