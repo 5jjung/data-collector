@@ -397,6 +397,42 @@ function loadBrowserCache(sheets, spreadsheetId) {
   return browserCachePromise;
 }
 
+// [수정64] 크롬 수집 끊김 알림 (2026-12-15 사용자 요청): 브라우저_수집 마지막 수집이 2시간 넘으면
+//   담당자 개인 슬랙(env SLACK_WEBHOOK_WATCHDOG, 슬랙 워크플로 웹후크 → 개인 DM)으로 한 번, 다시 들어오면 복구 알림 한 번.
+//   상태는 숨김 탭 '수집_알림상태' A1 ('ok' 또는 'down:마지막 수집 시각'). 보내기 실패하면 상태를 안 바꿔 다음 회차에 다시 보냄.
+const WATCHDOG_SHEET = '수집_알림상태';
+const WATCHDOG_MIN = Number(process.env.WATCHDOG_MINUTES || 120);
+async function collectWatchdog(sheets, cache) {
+  const url = process.env.SLACK_WEBHOOK_WATCHDOG;
+  if (!url) return;
+  try {
+    const times = [...cache.values()].map((v) => Date.parse(v.t)).filter(Number.isFinite);
+    if (!times.length) return; // 아직 한 번도 수집 안 한 새 시트
+    const latest = Math.max(...times), ageMin = Math.round((currentTime().getTime() - latest) / 60000);
+    await ensureSheets(sheets, [WATCHDOG_SHEET]);
+    const cell = String((await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${WATCHDOG_SHEET}'!A1` })).data.values?.[0]?.[0] || 'ok');
+    const kst = (ms) => { const d = new Date(ms + 9 * 3600000).toISOString(); return `${shortDate(d.slice(0, 10))} ${d.slice(11, 16)}`; };
+    const hours = (min) => (min >= 120 ? `${Math.round(min / 6) / 10}시간` : `${min}분`);
+    let text = '', next = cell;
+    if (ageMin > WATCHDOG_MIN && !cell.startsWith('down')) {
+      text = `⚠️ ${BRAND_LABEL} 크롬 수집 끊김: 마지막 수집 ${kst(latest)} (${hours(ageMin)} 전)\n보는 사람 수·누적 구매가 안 들어와요. 중앙 노트북이 켜져 있는지, 크롬 무신사 탭·Tampermonkey가 살아 있는지 확인해 주세요.`;
+      next = `down:${new Date(latest).toISOString()}`;
+    } else if (ageMin <= WATCHDOG_MIN && cell.startsWith('down')) {
+      const from = Date.parse(cell.slice(5));
+      text = `✅ ${BRAND_LABEL} 크롬 수집 다시 들어옴 (${kst(latest)})${Number.isFinite(from) ? ` · 끊긴 시간 ${kst(from)} ~ ${kst(latest)} (${hours(Math.round((latest - from) / 60000))})` : ''}`;
+      next = 'ok';
+    }
+    if (!text) return;
+    if (DRY_RUN) { console.log(`[수집 끊김 알림 DRY-RUN] ${text}`); return; }
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    if (!res.ok) { console.warn(`[경고] 수집 끊김 알림 실패 (status: ${res.status})`); return; }
+    await sheets.spreadsheets.values.update({ spreadsheetId: SPREADSHEET_ID, range: `'${WATCHDOG_SHEET}'!A1`, valueInputOption: 'RAW', requestBody: { values: [[next]] } });
+    console.log(`   -> 수집 끊김 알림 보냄 (${next})`);
+  } catch (e) {
+    console.warn(`[경고] 수집 끊김 점검 실패: ${e.message}`);
+  }
+}
+
 // 이 수집 결과가 충분히 최신인가? (50분 이내)
 function isFresh(entry) {
   const t = Date.parse(entry?.t);
@@ -1062,6 +1098,7 @@ async function main() {
   const all = [];
   // [수정16] 무신사에 직접 묻지 않고 '브라우저_수집' 탭을 한 번 읽어 둡니다.
   const browserCache = await loadBrowserCache(sheets, SPREADSHEET_ID);
+  await collectWatchdog(sheets, browserCache); // [수정64]
   // [수정53] 상품등록에서 가져온 상품은 이름이 비어 있을 수 있음 → 크롬이 읽은 상품명으로 채움
   for (const p of uniqueProducts) if (!p.name) { const n = browserCache.get(p.code)?.stock?.detail?.goodsNm; if (n) p.name = n; }
   // [수정23] 상품등록 시즌 (브랜드 목록에 없는 상품의 30분 줄을 어느 시즌 탭에 넣을지)
@@ -1733,6 +1770,7 @@ function tabLayout() {
     ['code', MISSING_SHEET, '목록에서 사라진 상품. 비어 있으면 정상.'],
     ['code', '품절_상태저장', '상품별 직전 품절 상태 (다음 확인 때 비교용).'],
     ['code', '품절_대기알림', '알림 시간 밖에 생긴 품절 변동을 잠깐 모아 두는 곳.'],
+    ...(process.env.SLACK_WEBHOOK_WATCHDOG ? [['code', WATCHDOG_SHEET, '크롬 수집 끊김 알림을 보냈는지 기억 (ok 또는 down:마지막 수집 시각).']] : []),
     ...(COMPETITOR_SLACK ? [['code', COMP_STATE_SHEET, '경쟁 상품의 직전 가격·할인·행사·품절 상태와 하루 요약 보낸 날짜 (변화 알림 비교용).']] : []),
   ];
   return { rows, raw };
@@ -2747,4 +2785,4 @@ async function runIntegrated() {
   if (errors.length) process.exitCode = 1;
 }
 if (require.main === module) runIntegrated().catch(e => { console.error(e); process.exitCode = 1; });
-else module.exports = { buildSalesFlow }; // [수정63] 미리보기·검사용
+else module.exports = { buildSalesFlow, collectWatchdog }; // [수정63][수정64] 미리보기·검사용
