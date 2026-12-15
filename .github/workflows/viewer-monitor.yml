@@ -58,6 +58,7 @@ jobs:
           VIEWER_SPREADSHEET_ID: ${{ vars.OPERATING_SPREADSHEET_ID }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_VIEWER }}
           SLACK_WEBHOOK_STOCK: ${{ secrets.SLACK_WEBHOOK_STOCK }}
+          SLACK_WEBHOOK_WATCHDOG: ${{ secrets.SLACK_WEBHOOK_WATCHDOG }}   # [수정64] 크롬 수집 2시간 끊김 → 담당자 개인 슬랙 (없으면 꺼짐)
           COMPETITOR_SLACK: "on"   # [수정61] 경쟁 상품 슬랙: 변화 바로 + 매일 오전 9시 요약 (끄려면 off)
           SALES_FLOW_ALERT: "on"   # [수정63] 시청자 50명 알림 대신 판매 흐름(오늘 vs 어제 같은 시각), 평일 10·13·16·18시
           MONITOR_MODE: ${{ github.event.inputs.mode || (github.event.schedule == '7,37 0-9 * * 1-5' && 'both') || 'viewer' }}
