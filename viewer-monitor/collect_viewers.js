@@ -1180,7 +1180,8 @@ async function main() {
   console.log('[5/5] 구글시트에 기록 중...');
 
   // 모든 정상 수집 상품의 30분 단위 기록을 누적. 알림 기준 50명은 별도로 적용.
-  const hot = all.filter((p) => typeof p.viewers === 'number' && p.viewers >= VIEWER_THRESHOLD);
+  // [수정63] SALES_FLOW_ALERT=on 브랜드(키뮤어)는 50명 알림 대신 판매 흐름 알림
+  const hot = SALES_FLOW ? [] : all.filter((p) => typeof p.viewers === 'number' && p.viewers >= VIEWER_THRESHOLD);
   const loggable = all.filter((p) => p.like !== null || p.viewers !== null);
   // [수정23] 30분 줄 I~AA: 크롬 수집(상세·누적) + 카테고리 순위. 크롬 값이 오래됐으면 빈칸.
   const extCodes = new Set(all.map((p) => p.code));
@@ -1270,6 +1271,7 @@ async function main() {
   catch (e) { console.warn(`[경고] '${SALES_SHEET}' 기록 실패: ${e.message}`); }
   const compGroups = await writeCompareTab(sheets, competitors, [...all, ...extras], alertInfo, detailOf, stamp); // [수정45]
   await competitorSlack(sheets, competitors, compGroups, [...all, ...extras], alertInfo, detailOf, stamp); // [수정61]
+  await salesFlowSlack(sheets, compGroups, stamp); // [수정63]
   await updateTabGuide(sheets); // [수정46]
   // [수정29] 무신사 행사 딱지 시작·종료 시각 → '우리행사' 탭
   try {
@@ -1957,6 +1959,166 @@ async function competitorSlack(sheets, competitors, groups, items, info, detailO
   }
 }
 
+// [수정63] 판매 흐름 알림 (2026-12-15 민혁님 요청, env SALES_FLOW_ALERT=on 브랜드만 = 키뮤어)
+//   「실시간 시청자 50명 이상」 대신 평일 SALES_FLOW_HOURS(기본 10·13·16·18시) 회차에
+//   「우리 주요 상품 오늘 vs 어제 같은 시각까지 판매」 + 경쟁_비교 묶음별 비교를 보냄.
+//   판매 = 그 시각까지 마지막 누적 구매수 − 전날 마지막 기록 누적 구매수 (어제도 그제 마지막 기록부터).
+//   누적 0 = 판매 숨김, 기준 0 → N = 집계 불가, 기록 없음 = 어제 기록 없음. D열 알림 OFF 상품도 포함.
+//   데이터는 본 시트 XXFW_30분기록 (이번 회차 줄까지 쓴 뒤 읽음).
+const SALES_FLOW = (process.env.SALES_FLOW_ALERT || 'off').trim().toLowerCase() === 'on';
+const SALES_FLOW_HOURS = (process.env.SALES_FLOW_HOURS || '10,13,16,18').split(',').map(Number);
+const SALES_FLOW_TOP = 10;
+const SALES_FLOW_LATE_BASE = 23 * 60; // 전날 마지막 기록이 23:00 전이면 「기준 기록」 표시
+// 30분기록 칸 번호 (LIKE_LOG_HEADER 기준)
+const LOG_IX = Object.fromEntries(LIKE_LOG_HEADER.map((h, i) => [h, i]));
+
+function salesFlowDue(date = currentTime()) {
+  const { weekday, minutes } = kstClock(date);
+  if (['Sat', 'Sun'].includes(weekday)) return false;
+  // shortcut: 그 시각 0~29분 회차면 보냄 → 그 사이 수동 실행이 있으면 한 번 더 감, 잦으면 보낸 회차 기록 추가
+  return SALES_FLOW_HOURS.some((h) => minutes >= h * 60 && minutes < h * 60 + 30);
+}
+
+// 시트 날짜·시간 (숫자 일련값 또는 글자) → 'YYYY-MM-DD' / 분
+function sheetDate(v) {
+  if (typeof v === 'number') return new Date(Date.UTC(1899, 11, 30) + Math.floor(v) * 86400000).toISOString().slice(0, 10);
+  const m = String(v ?? '').trim().match(/^(\d{4})[-.\/]\s*(\d{1,2})[-.\/]\s*(\d{1,2})/);
+  return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : '';
+}
+function sheetMinutes(v) {
+  if (typeof v === 'number') return Math.round((v - Math.floor(v)) * 1440);
+  const m = String(v ?? '').trim().match(/^(\d{1,2}):(\d{2})/);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+function addDays(date, n) { const d = new Date(`${date}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+const hhmm = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+
+// rows: 30분기록 A~ 줄 (제목 제외, UNFORMATTED). groups: writeCompareTab 결과. 반환: 슬랙 글.
+function buildSalesFlow(rows, groups, stamp) {
+  const nowMin = sheetMinutes(stamp.time), today = stamp.date, yday = addDays(today, -1);
+  const num = (v) => (v === '' || v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
+  const recs = new Map(); // 상품번호 → [{date, min, buy, row}] (누적 구매수 있는 줄만, 시간 순)
+  const lastBefore = new Map(); // 날짜 → 그 날짜 전 마지막 기록 {date, min} (시트 전체)
+  for (const r of rows) {
+    const code = String(r[LOG_IX['상품번호']] ?? '').trim(), buy = num(r[LOG_IX['누적 구매수']]);
+    const date = sheetDate(r[LOG_IX['날짜']]), min = sheetMinutes(r[LOG_IX['시간']]);
+    if (!code || buy === null || !date || min === null) continue;
+    if (!recs.has(code)) recs.set(code, []);
+    recs.get(code).push({ date, min, buy, row: r });
+  }
+  for (const list of recs.values()) list.sort((a, b) => (a.date === b.date ? a.min - b.min : a.date < b.date ? -1 : 1));
+  const key = (x) => `${x.date} ${hhmm(x.min)}`;
+  // 그 날 cutoff분까지 마지막 기록 / 그 날 전 마지막 기록
+  const endOf = (list, date, cut) => { let e = null; for (const x of list) if (x.date === date && x.min <= cut) e = x; return e; };
+  const baseOf = (list, date) => { let b = null; for (const x of list) if (x.date < date) b = x; return b; };
+  for (const d of [today, yday]) for (const list of recs.values()) { const b = baseOf(list, d); if (b && (!lastBefore.has(d) || key(b) > key(lastBefore.get(d)))) lastBefore.set(d, b); }
+  // 판매 = 숫자 또는 '판매 숨김' / '집계 불가' / '기록 없음'
+  const sold = (list, date, cut) => {
+    const e = list && endOf(list, date, cut), b = list && baseOf(list, date);
+    if (!e || !b) return { v: '기록 없음', e };
+    if (b.date < addDays(date, -1)) return { v: '집계 불가', e }; // 기준이 전날보다 오래됨 = 그 사이 수집 끊김, 며칠치가 섞임
+    if (e.buy === 0) return { v: '판매 숨김', e };
+    if (b.buy === 0 || e.buy < b.buy) return { v: '집계 불가', e };
+    return { v: e.buy - b.buy, e };
+  };
+  const isNum = (v) => typeof v === 'number';
+  const pct = (t, y) => {
+    if (!isNum(t) || !isNum(y)) return '';
+    if (y === 0) return t > 0 ? '신규' : '';
+    const p = Math.round(((t - y) / y) * 100);
+    return p > 0 ? `▲${p}%` : p < 0 ? `▼${-p}%` : '±0%';
+  };
+  const cnt = (v) => (isNum(v) ? `${v.toLocaleString('ko-KR')}장` : v);
+  const ydCnt = (v) => (v === '기록 없음' ? '어제 기록 없음' : `어제 ${cnt(v)}`);
+  const stat = new Map();
+  for (const [code, list] of recs) {
+    const t = sold(list, today, nowMin), y = sold(list, yday, nowMin);
+    if (!t.e) continue; // 오늘 기록 없는 상품(수집 중지 등)은 뺌
+    const r = t.e.row;
+    stat.set(code, { code, t: t.v, y: y.v, row: r, yrow: y.e?.row, kind: String(r[LOG_IX['구분']] ?? '').trim(), name: String(r[LOG_IX['상품명']] ?? '').trim() || code });
+  }
+  const ours = [...stat.values()].filter((s) => s.kind !== KIND_COMP);
+  const top = (f) => ours.filter((s) => isNum(s[f])).sort((a, b) => b[f] - a[f]).slice(0, SALES_FLOW_TOP).filter((s) => s[f] > 0);
+  const pick = [...new Set([...top('t'), ...top('y')])].sort((a, b) => (isNum(b.t) ? b.t : -1) - (isNum(a.t) ? a.t : -1));
+  const sum = (list, f) => (list.some((s) => isNum(s[f])) ? list.reduce((a, s) => a + (isNum(s[f]) ? s[f] : 0), 0) : (list.length ? '집계 불가' : 0));
+  const skipped = ours.filter((s) => !isNum(s.t)).length;
+
+  const price = (r) => { const f = num(r[LOG_IX['최종가']]), rate = num(r[LOG_IX['할인율']]); return f === null ? '' : `${f.toLocaleString('ko-KR')}원${rate ? `(${rate}%)` : ''}`; };
+  const rank = (s) => {
+    const t = num(s.row[LOG_IX['카테고리 순위']]); if (t === null) return ''; // 순위 없으면 칸 생략
+    const y = s.yrow ? num(s.yrow[LOG_IX['카테고리 순위']]) : null;
+    const ch = y === null ? '' : y > t ? `(▲${y - t})` : y < t ? `(▼${t - y})` : '(-)';
+    return `${String(s.row[LOG_IX['카테고리']] ?? '').trim() || '카테고리'} ${t}위${ch}`;
+  };
+  const viewers = (s) => {
+    const t = num(s.row[LOG_IX['보는 사람 수']]); if (t === null) return '';
+    const y = s.yrow ? num(s.yrow[LOG_IX['보는 사람 수']]) : null;
+    return `👀 지금 ${t}명 (어제 같은 시각 ${y === null ? '기록 없음' : `${y}명`})`;
+  };
+  const vs = (t, y) => { const p = pct(t, y); return `오늘 ${cnt(t)} (${ydCnt(y)}${p ? ` · ${p}` : ''})`; };
+  const link = (s) => `*<${productUrl(s.code)}|${s.name}>*`;
+
+  const head = [];
+  head.push(`📊 ${BRAND_LABEL} 판매 흐름 (${shortDate(today)} ${stamp.time} · 어제 ${stamp.time}까지와 비교)`);
+  const tp = pct(sum(ours, 't'), sum(ours, 'y'));
+  head.push(`우리 상품 전체: 오늘 ${cnt(sum(ours, 't'))} (어제 같은 시각 ${cnt(sum(ours, 'y'))}${tp ? ` · ${tp}` : ''})${skipped ? ` _숨김·집계 불가 ${skipped}개 제외_` : ''}`);
+  // 전날 마지막 기록이 자정보다 한참 이르면 그 사이 판매가 넘어옴 → 기준 기록 표시
+  for (const [d, label] of [[today, '오늘'], [yday, '어제']]) {
+    const b = lastBefore.get(d);
+    if (!b) continue;
+    if (b.date < addDays(d, -1)) head.push(`⚠️ ${label} 판매 집계 불가: 기준 기록 ${shortDate(b.date)} ${hhmm(b.min)} 뒤로 수집이 끊겨 며칠치가 섞임`);
+    else if (b.min < SALES_FLOW_LATE_BASE) head.push(`⚠️ ${label} 기준 기록 ${hhmm(b.min)} (전날 그 뒤 판매가 ${label}에 포함)`);
+  }
+
+  const lines = pick.map((s, i) => {
+    const sub = [viewers(s), price(s.row) && `최종가 ${price(s.row)}`, rank(s)].filter(Boolean).join(' · ');
+    return `${i + 1}. ${link(s)} — ${vs(s.t, s.y)}${sub ? `\n      ${sub}` : ''}`;
+  });
+  const blocks = [`${head.join('\n')}\n\n${lines.length ? lines.join('\n') : '오늘·어제 판매가 잡힌 우리 상품이 없어요.'}`];
+
+  // 🆚 경쟁: 같은 묶음 이유(예: 코트)·같은 우리 상품끼리 한 묶음
+  const comp = new Map();
+  for (const [code, g] of groups || []) {
+    const k = `${g.why}|${[...g.ours].sort().join(',')}`;
+    if (!comp.has(k)) comp.set(k, { why: g.why, ours: g.ours, comps: [] });
+    comp.get(k).comps.push(code);
+  }
+  if (comp.size) {
+    const out = ['🆚 경쟁 (경쟁_비교 탭 묶음별)'];
+    for (const g of comp.values()) {
+      const our = g.ours.map((c) => stat.get(String(c))).filter(Boolean);
+      out.push(`*${g.why || '묶음'}* — 우리 묶음 합 오늘 ${cnt(sum(our, 't'))} (어제 ${cnt(sum(our, 'y'))})`);
+      for (const c of g.comps) {
+        const s = stat.get(String(c));
+        if (!s) { out.push(`- ${c} 오늘 기록 없음`); continue; }
+        out.push(`- ${link(s)} ${vs(s.t, s.y)}${[price(s.row), rank(s)].filter(Boolean).map((x) => ` · ${x}`).join('')}`);
+      }
+    }
+    blocks.push(out.join('\n'));
+  }
+  return blocks.join('\n\n───────────────\n\n');
+}
+
+async function salesFlowSlack(sheets, groups, stamp) {
+  if (!SALES_FLOW) return;
+  const preview = process.env.SALES_FLOW_PREVIEW === '1';
+  if (!preview && !salesFlowDue()) return;
+  try {
+    const rows = [];
+    for (const { season } of VIEWER_SEASONS) {
+      const r = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `'${seasonLogSheet(season)}'!A2:${LIKE_LOG_LAST_COL}`, valueRenderOption: 'UNFORMATTED_VALUE' });
+      rows.push(...(r.data.values || []));
+    }
+    const text = buildSalesFlow(rows, groups, stamp) + '\n\n' + runFooter();
+    const webhookUrl = process.env.SLACK_WEBHOOK_URL;
+    if (DRY_RUN || preview || !webhookUrl) { console.log(`[판매 흐름 슬랙 ${preview ? '미리보기' : DRY_RUN ? 'DRY-RUN' : '웹훅 없음'}]\n${text}`); return; }
+    const res = await fetch(webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    console.log(res.ok ? '   -> 판매 흐름 슬랙 발송' : `   [경고] 판매 흐름 슬랙 실패 (status: ${res.status})`);
+  } catch (e) {
+    console.warn(`[경고] 판매 흐름 알림 실패: ${e.message}`);
+  }
+}
+
 async function writeSalesDaily(sheets, products, cache, stamp, promoOf = () => '', kindOf = () => KIND_OURS, firstToday = new Map()) {
   const fresh = [];
   // [수정22] 보는 사람 목록(products)에 없는 상품(알림 OFF·품절 감시만 하는 상품 등)도
@@ -2584,4 +2746,5 @@ async function runIntegrated() {
   }
   if (errors.length) process.exitCode = 1;
 }
-runIntegrated().catch(e => { console.error(e); process.exitCode = 1; });
+if (require.main === module) runIntegrated().catch(e => { console.error(e); process.exitCode = 1; });
+else module.exports = { buildSalesFlow }; // [수정63] 미리보기·검사용
